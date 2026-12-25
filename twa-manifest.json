@@ -1,0 +1,40 @@
+{
+  "packageId": "com.buildnbloom.app",
+  "host": "ais-pre-ckt253m35jds6sjbftatos-737740251167.europe-west3.run.app",
+  "name": "Build and Bloom",
+  "launcherName": "BuildnBloom",
+  "display": "standalone",
+  "themeColor": "#1F4524",
+  "themeColorDark": "#121512",
+  "navigationColor": "#1F4524",
+  "navigationColorDark": "#121512",
+  "navigationDividerColor": "#1F4524",
+  "navigationDividerColorDark": "#121512",
+  "backgroundColor": "#1F4524",
+  "enableNotifications": false,
+  "startUrl": "/",
+  "iconUrl": "https://ais-pre-ckt253m35jds6sjbftatos-737740251167.europe-west3.run.app/pwa-512x512.png",
+  "maskableIconUrl": "https://ais-pre-ckt253m35jds6sjbftatos-737740251167.europe-west3.run.app/pwa-maskable-512x512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "buildnbloom"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://ais-pre-ckt253m35jds6sjbftatos-737740251167.europe-west3.run.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {},
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://ais-pre-ckt253m35jds6sjbftatos-737740251167.europe-west3.run.app/",
+  "minSdkVersion": 21,
+  "orientation": "default",
+  "fingerprints": []
+}

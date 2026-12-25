@@ -1,0 +1,8 @@
+{
+  "name": "Build n Bloom",
+  "description": "BuildnBloom",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

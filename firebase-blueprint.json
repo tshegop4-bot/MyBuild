@@ -1,0 +1,1045 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account and active company workspace reference.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Full display name of the user."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Verified account email address."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Profile avatar URL."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "manager"],
+          "description": "Workspace account role."
+        },
+        "activeCompanyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Currently selected company workspace ID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "Company": {
+      "title": "Company",
+      "description": "Construction company tenant workspace and SaaS subscription configuration.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "licenseNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "region": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "planTier": {
+          "type": "string",
+          "enum": ["Starter", "Operations", "Enterprise"]
+        },
+        "annualRevenueTarget": {
+          "type": "number"
+        },
+        "seededDemo": {
+          "type": "boolean"
+        },
+        "brandTheme": {
+          "type": "object",
+          "description": "Optional per-company visual theme matching the company's website design.",
+          "properties": {
+            "websiteUrl": { "type": "string", "maxLength": 240 },
+            "logoUrl": { "type": "string", "maxLength": 300 },
+            "primaryColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            "secondaryColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            "accentBgColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            "surfaceBgColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            "stripBgColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            "fontPairing": {
+              "type": "string",
+              "enum": ["jakarta-dm", "inter-clean", "editorial-serif", "industrial-grotesk"]
+            },
+            "cornerStyle": {
+              "type": "string",
+              "enum": ["sharp", "rounded", "pill"]
+            },
+            "defaultMode": {
+              "type": "string",
+              "enum": ["system", "light", "dark"]
+            },
+            "tagline": { "type": "string", "maxLength": 140 }
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "licenseNumber", "region", "planTier", "annualRevenueTarget", "seededDemo", "createdAt", "updatedAt"]
+    },
+    "ClientAccount": {
+      "title": "ClientAccount",
+      "description": "Commercial, industrial, civic, or residential client organization.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "organizationName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "primaryContact": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "billingAddress": {
+          "type": "string",
+          "maxLength": 220
+        },
+        "sector": {
+          "type": "string",
+          "enum": ["Commercial", "Industrial", "Residential", "Civic"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "prospect", "archived"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "organizationName", "primaryContact", "email", "phone", "billingAddress", "sector", "status", "createdAt", "updatedAt"]
+    },
+    "LeadDeal": {
+      "title": "LeadDeal",
+      "description": "Construction sales opportunity and bid pipeline deal.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "contactEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "contactPhone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "projectType": {
+          "type": "string",
+          "enum": ["Commercial", "Industrial", "Tenant Improvement", "Civic", "Residential"]
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["inquiry", "site-walk", "estimating", "bid-submitted", "won", "lost"]
+        },
+        "estimatedValue": {
+          "type": "number"
+        },
+        "probability": {
+          "type": "number"
+        },
+        "targetCloseDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "title", "clientName", "contactEmail", "contactPhone", "projectType", "stage", "estimatedValue", "probability", "targetCloseDate", "notes", "createdAt", "updatedAt"]
+    },
+    "ConstructionProject": {
+      "title": "ConstructionProject",
+      "description": "Active or upcoming construction jobsite with budget and schedule telemetry.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "siteAddress": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 220
+        },
+        "status": {
+          "type": "string",
+          "enum": ["precon", "active", "inspection", "punchlist", "completed"]
+        },
+        "contractValue": {
+          "type": "number"
+        },
+        "spentToDate": {
+          "type": "number"
+        },
+        "progressPct": {
+          "type": "number"
+        },
+        "superintendent": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "targetEndDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "coverImage": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "projectCode", "name", "clientName", "siteAddress", "status", "contractValue", "spentToDate", "progressPct", "superintendent", "startDate", "targetEndDate", "coverImage", "createdAt", "updatedAt"]
+    },
+    "EstimateBid": {
+      "title": "EstimateBid",
+      "description": "Cost breakdown estimate and client proposal.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "estimateCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "sent", "approved", "rejected"]
+        },
+        "laborCost": {
+          "type": "number"
+        },
+        "materialCost": {
+          "type": "number"
+        },
+        "subCost": {
+          "type": "number"
+        },
+        "overheadPct": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "validUntil": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "scopeSummary": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "estimateCode", "title", "clientName", "status", "laborCost", "materialCost", "subCost", "overheadPct", "totalAmount", "validUntil", "scopeSummary", "createdAt", "updatedAt"]
+    },
+    "Subcontractor": {
+      "title": "Subcontractor",
+      "description": "Trade subcontractor profile with license and insurance compliance tracking.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "trade": {
+          "type": "string",
+          "enum": ["Structural Steel", "Concrete", "MEP", "Electrical", "Glazing", "Roofing", "Earthwork", "Finish Carpentry"]
+        },
+        "contactName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "licenseNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "insuranceExpiry": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "coiStatus": {
+          "type": "string",
+          "enum": ["verified", "expiring", "expired"]
+        },
+        "rating": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "companyName", "trade", "contactName", "email", "phone", "licenseNumber", "insuranceExpiry", "coiStatus", "rating", "createdAt", "updatedAt"]
+    },
+    "FieldLog": {
+      "title": "FieldLog",
+      "description": "Jobsite daily log, RFI, change order, or safety observation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "logType": {
+          "type": "string",
+          "enum": ["daily-log", "rfi", "change-order", "safety"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "weather": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "crewCount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "in-review", "resolved"]
+        },
+        "impactAmount": {
+          "type": "number"
+        },
+        "logDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "projectId", "projectName", "logType", "title", "summary", "weather", "crewCount", "status", "impactAmount", "logDate", "createdAt", "updatedAt"]
+    },
+    "SubcontractorDocument": {
+      "title": "SubcontractorDocument",
+      "description": "Insurance compliance certificate or trade qualification record uploaded for a subcontractor.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subcontractorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subcontractorName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "docType": {
+          "type": "string",
+          "enum": ["COI - General Liability", "COIDA Letter of Good Standing", "SARS Tax Clearance / PIN", "Trade License", "Safety Plan", "Workers Comp", "W-9"]
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "fileSizeBytes": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "policyNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "coverageLimit": {
+          "type": "number"
+        },
+        "expirationDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "complianceStatus": {
+          "type": "string",
+          "enum": ["verified", "pending-review", "expired"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "subcontractorId", "subcontractorName", "docType", "fileName", "fileSizeBytes", "mimeType", "policyNumber", "coverageLimit", "expirationDate", "complianceStatus", "createdAt", "updatedAt"]
+    },
+    "SubcontractorDispatch": {
+      "title": "SubcontractorDispatch",
+      "description": "Scheduled subcontractor crew dispatch assignment to an active jobsite.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subcontractorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subcontractorName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "trade": {
+          "type": "string",
+          "enum": ["Structural Steel", "Concrete", "MEP", "Electrical", "Glazing", "Roofing", "Earthwork", "Finish Carpentry"]
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "scopeTask": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 180
+        },
+        "shiftDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "endDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "crewSize": {
+          "type": "number"
+        },
+        "dispatchStatus": {
+          "type": "string",
+          "enum": ["scheduled", "on-site", "completed", "delayed"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "subcontractorId", "subcontractorName", "trade", "projectId", "projectName", "scopeTask", "shiftDate", "endDate", "crewSize", "dispatchStatus", "notes", "createdAt", "updatedAt"]
+    },
+    "TenderComplianceProfile": {
+      "title": "TenderComplianceProfile",
+      "description": "Company procurement readiness profile (CSD, B-BBEE, CIDB, SARS Tax Clearance) for tender matching.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "csdNumber": { "type": "string", "maxLength": 40 },
+        "csdStatus": { "type": "string", "enum": ["Compliant", "Pending", "Non-Compliant"] },
+        "bbbeeLevel": { "type": "number" },
+        "cidbGrade": { "type": "string", "maxLength": 32 },
+        "cidbCrsNumber": { "type": "string", "maxLength": 40 },
+        "cipcRegistrationNumber": { "type": "string", "maxLength": 64 },
+        "sarsTaxNumber": { "type": "string", "maxLength": 40 },
+        "taxClearancePin": { "type": "string", "maxLength": 40 },
+        "taxClearanceExpiry": { "type": "string", "maxLength": 32 },
+        "uifReferenceNumber": { "type": "string", "maxLength": 64 },
+        "coidaNumber": { "type": "string", "maxLength": 64 },
+        "physicalAddress": { "type": "string", "maxLength": 220 },
+        "contactPhone": { "type": "string", "maxLength": 40 },
+        "primaryProvince": { "type": "string", "maxLength": 40 },
+        "coreCapabilities": { "type": "string", "maxLength": 400 },
+        "alertEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "csdNumber", "csdStatus", "bbbeeLevel", "cidbGrade", "cidbCrsNumber", "cipcRegistrationNumber", "sarsTaxNumber", "taxClearancePin", "taxClearanceExpiry", "uifReferenceNumber", "coidaNumber", "physicalAddress", "contactPhone", "primaryProvince", "coreCapabilities", "alertEmail", "createdAt", "updatedAt"]
+    },
+    "CompanyDirector": {
+      "title": "CompanyDirector",
+      "description": "Statutory company director details and shareholding record for South African procurement compliance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "idNumber": { "type": "string", "maxLength": 40 },
+        "roleTitle": { "type": "string", "maxLength": 64 },
+        "shareholdingPct": { "type": "number" },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "idVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "fullName", "idNumber", "roleTitle", "shareholdingPct", "email", "phone", "idVerified", "createdAt", "updatedAt"]
+    },
+    "TenderVaultDocument": {
+      "title": "TenderVaultDocument",
+      "description": "Company compliance certificate verified by AI OCR for tender readiness.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "docType": { "type": "string", "enum": ["CSD Summary Report", "CIDB Certificate", "COIDA Letter of Good Standing", "UIF Registration / Certificate", "CIPC Documents", "Director Certified IDs", "SARS Tax Compliance / PIN", "B-BBEE Certificate", "Tax Clearance PIN", "CIPC Registration"] },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "fileSizeBytes": { "type": "number" },
+        "mimeType": { "type": "string", "maxLength": 100 },
+        "registrationOrPin": { "type": "string", "maxLength": 64 },
+        "issuer": { "type": "string", "maxLength": 120 },
+        "expirationDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["verified", "expiring", "expired"] },
+        "ocrNotes": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "docType", "fileName", "fileSizeBytes", "mimeType", "registrationOrPin", "issuer", "expirationDate", "status", "ocrNotes", "createdAt", "updatedAt"]
+    },
+    "TenderOpportunity": {
+      "title": "TenderOpportunity",
+      "description": "Tracked public tender with AI qualification match, generated bid draft, and deadline reminder state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ocid": { "type": "string", "maxLength": 128 },
+        "referenceCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "procuringEntity": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "province": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 40 },
+        "closingDate": { "type": "string", "maxLength": 32 },
+        "estimatedValue": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 12 },
+        "portalUrl": { "type": "string", "maxLength": 300 },
+        "workflowStatus": { "type": "string", "enum": ["discovered", "qualified", "draft-ready", "submitted-portal", "declined"] },
+        "qualified": { "type": "boolean" },
+        "matchScore": { "type": "number" },
+        "biddingMethodSuggestion": { "type": "string", "maxLength": 200 },
+        "rationaleSummary": { "type": "string", "maxLength": 1000 },
+        "missingDocsSummary": { "type": "string", "maxLength": 600 },
+        "draftCoverLetter": { "type": "string", "maxLength": 3500 },
+        "draftMethodology": { "type": "string", "maxLength": 3500 },
+        "draftPricingNotes": { "type": "string", "maxLength": 1500 },
+        "reminderEnabled": { "type": "boolean" },
+        "reminderLeadDays": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "ocid", "referenceCode", "title", "procuringEntity", "province", "category", "closingDate", "estimatedValue", "currency", "portalUrl", "workflowStatus", "qualified", "matchScore", "biddingMethodSuggestion", "rationaleSummary", "missingDocsSummary", "draftCoverLetter", "draftMethodology", "draftPricingNotes", "reminderEnabled", "reminderLeadDays", "createdAt", "updatedAt"]
+    },
+    "BusinessPlan": {
+      "title": "BusinessPlan",
+      "description": "Construction company strategic business plan with narrative sections, 3-year financial projections, and milestones.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "planType": {
+          "type": "string",
+          "enum": ["annual-growth", "bank-funding", "tender-expansion", "cidb-upgrade", "custom"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "in-review", "approved"]
+        },
+        "planningHorizon": {
+          "type": "string",
+          "enum": ["1-year", "3-year", "5-year"]
+        },
+        "targetYear": { "type": "string", "minLength": 4, "maxLength": 12 },
+        "executiveSummary": { "type": "string", "maxLength": 2500 },
+        "companyOverview": { "type": "string", "maxLength": 2500 },
+        "marketAnalysis": { "type": "string", "maxLength": 2500 },
+        "servicesAndCompetitiveEdge": { "type": "string", "maxLength": 2500 },
+        "salesAndTenderStrategy": { "type": "string", "maxLength": 2500 },
+        "operationsAndDelivery": { "type": "string", "maxLength": 2500 },
+        "teamAndGovernance": { "type": "string", "maxLength": 2000 },
+        "riskAndCompliancePlan": { "type": "string", "maxLength": 2000 },
+        "year1Revenue": { "type": "number" },
+        "year2Revenue": { "type": "number" },
+        "year3Revenue": { "type": "number" },
+        "grossMarginPct": { "type": "number" },
+        "monthlyFixedOverhead": { "type": "number" },
+        "startupOrCapexBudget": { "type": "number" },
+        "fundingRequired": { "type": "number" },
+        "workingCapitalMonths": { "type": "number" },
+        "milestonesText": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ownerId", "title", "planType", "status", "planningHorizon", "targetYear", "executiveSummary", "companyOverview", "marketAnalysis", "servicesAndCompetitiveEdge", "salesAndTenderStrategy", "operationsAndDelivery", "teamAndGovernance", "riskAndCompliancePlan", "year1Revenue", "year2Revenue", "year3Revenue", "grossMarginPct", "monthlyFixedOverhead", "startupOrCapexBudget", "fundingRequired", "workingCapitalMonths", "milestonesText", "createdAt", "updatedAt"]
+    },
+    "ProjectMilestone": {
+      "title": "ProjectMilestone",
+      "description": "Construction project phase milestone (e.g. planning, permitting, foundation, framing, finishing) with progress percentage and due date.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["planning", "permitting", "site-prep", "foundation", "framing", "mep-rough-in", "exterior", "finishing", "inspection", "handover", "custom"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "sequenceOrder": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["not-started", "in-progress", "delayed", "completed"]
+        },
+        "progressPct": {
+          "type": "number"
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "assignee": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "projectId", "projectName", "phase", "title", "sequenceOrder", "status", "progressPct", "dueDate", "assignee", "notes", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles."
+    },
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/Company" },
+      "description": "Construction company tenant workspaces."
+    },
+    "/companies/{companyId}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/ClientAccount" },
+      "description": "Client organizations belonging to a company."
+    },
+    "/companies/{companyId}/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/LeadDeal" },
+      "description": "CRM sales opportunities and bid pipeline deals."
+    },
+    "/companies/{companyId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ConstructionProject" },
+      "description": "Active and upcoming construction jobsites."
+    },
+    "/companies/{companyId}/estimates/{estimateId}": {
+      "schema": { "$ref": "#/entities/EstimateBid" },
+      "description": "Cost estimates and formal bid proposals."
+    },
+    "/companies/{companyId}/subcontractors/{subId}": {
+      "schema": { "$ref": "#/entities/Subcontractor" },
+      "description": "Trade subcontractors and compliance records."
+    },
+    "/companies/{companyId}/subcontractorDocs/{docId}": {
+      "schema": { "$ref": "#/entities/SubcontractorDocument" },
+      "description": "Uploaded insurance certificates and trade compliance documents."
+    },
+    "/companies/{companyId}/dispatches/{dispatchId}": {
+      "schema": { "$ref": "#/entities/SubcontractorDispatch" },
+      "description": "Subcontractor crew scheduling and dispatch assignments."
+    },
+    "/companies/{companyId}/dailyLogs/{logId}": {
+      "schema": { "$ref": "#/entities/FieldLog" },
+      "description": "Jobsite daily logs, RFIs, change orders, and safety reports."
+    },
+    "/companies/{companyId}/tenderProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/TenderComplianceProfile" },
+      "description": "Procurement compliance profile for tender matching."
+    },
+    "/companies/{companyId}/tenderDocs/{docId}": {
+      "schema": { "$ref": "#/entities/TenderVaultDocument" },
+      "description": "Verified company tender compliance certificates."
+    },
+    "/companies/{companyId}/tenderOpportunities/{tenderId}": {
+      "schema": { "$ref": "#/entities/TenderOpportunity" },
+      "description": "Tracked public tenders with AI evaluations, bid drafts, and deadline alerts."
+    },
+    "/companies/{companyId}/companyDirectors/{directorId}": {
+      "schema": { "$ref": "#/entities/CompanyDirector" },
+      "description": "Statutory company directors and shareholding verification records."
+    },
+    "/companies/{companyId}/businessPlans/{planId}": {
+      "schema": { "$ref": "#/entities/BusinessPlan" },
+      "description": "Company strategic business plans, financial forecasts, and execution milestones."
+    },
+    "/companies/{companyId}/projectMilestones/{milestoneId}": {
+      "schema": { "$ref": "#/entities/ProjectMilestone" },
+      "description": "Construction phase milestones with progress tracking and due dates linked to a parent project."
+    }
+  }
+}

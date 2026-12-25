@@ -1,0 +1,121 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Dynamic per-company brand theme variables (overridden at runtime) */
+    --bnb-primary: #26532b;
+    --bnb-primary-hover: #1e4623;
+    --bnb-primary-fg: #ffffff;
+    --bnb-primary-dark: #2f6a36;
+    --bnb-primary-text: #26532b;
+    --bnb-primary-text-dark: #6ee7b7;
+    --bnb-primary-soft: #eef3ef;
+    --bnb-primary-soft-border: #bdc8b4;
+    --bnb-secondary: #5ea329;
+    --bnb-accent-panel: #cdd6c5;
+    --bnb-accent-panel-border: #bdc8b4;
+    --bnb-accent-panel-dark: #19241b;
+    --bnb-surface: #faf9f6;
+    --bnb-strip: #f4f3ee;
+    --bnb-charcoal: #121512;
+    --bnb-radius-btn: 0.5rem;
+    --bnb-radius-card: 0.75rem;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono, code, pre {
+    font-family: var(--font-mono);
+  }
+}
+
+.bnb-btn-primary {
+  background-color: var(--bnb-primary);
+  color: var(--bnb-primary-fg);
+  border-radius: var(--bnb-radius-btn);
+  transition: background-color 150ms ease, opacity 150ms ease, filter 150ms ease;
+}
+
+.bnb-btn-primary:hover:not(:disabled) {
+  background-color: var(--bnb-primary-hover);
+}
+
+.dark .bnb-btn-primary {
+  background-color: var(--bnb-primary-dark);
+}
+
+.bnb-text-primary {
+  color: var(--bnb-primary-text);
+}
+
+.dark .bnb-text-primary {
+  color: var(--bnb-primary-text-dark);
+}
+
+.bnb-bg-surface {
+  background-color: var(--bnb-surface);
+}
+
+.dark .bnb-bg-surface {
+  background-color: #0d110e;
+}
+
+.bnb-bg-strip {
+  background-color: var(--bnb-strip);
+}
+
+.dark .bnb-bg-strip {
+  background-color: #121713;
+}
+
+.bnb-bg-accent-panel {
+  background-color: var(--bnb-accent-panel);
+  border-color: var(--bnb-accent-panel-border);
+}
+
+.dark .bnb-bg-accent-panel {
+  background-color: var(--bnb-accent-panel-dark);
+  border-color: #2a3b2d;
+}
+
+.bnb-card-radius {
+  border-radius: var(--bnb-radius-card);
+}
+
+.bnb-btn-radius {
+  border-radius: var(--bnb-radius-btn);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

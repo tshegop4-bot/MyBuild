@@ -1,0 +1,947 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // Global Hardened Primitives
+    // =========================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'Tshegop4@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isCompanyOwner(companyId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/companies/$(companyId)) &&
+        get(/databases/$(database)/documents/companies/$(companyId)).data.ownerId == request.auth.uid;
+    }
+
+    function isCompanyOwnerAfter(companyId) {
+      return isSignedIn() &&
+        existsAfter(/databases/$(database)/documents/companies/$(companyId)) &&
+        getAfter(/databases/$(database)/documents/companies/$(companyId)).data.ownerId == request.auth.uid;
+    }
+
+    // =========================================================
+    // Entity Validation Blueprints
+    // =========================================================
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'role', 'activeCompanyId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.role in ['owner', 'manager'] &&
+        (!('activeCompanyId' in data) || (data.activeCompanyId is string && data.activeCompanyId.size() <= 128 && data.activeCompanyId.matches('^[a-zA-Z0-9_\\-]*$'))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() <= 160 &&
+        data.createdAt is timestamp;
+    }
+
+    function isHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidBrandTheme(theme) {
+      return theme is map &&
+        theme.keys().hasAll([
+          'websiteUrl',
+          'logoUrl',
+          'primaryColor',
+          'secondaryColor',
+          'accentBgColor',
+          'surfaceBgColor',
+          'stripBgColor',
+          'fontPairing',
+          'cornerStyle',
+          'defaultMode',
+          'tagline'
+        ]) &&
+        theme.keys().hasOnly([
+          'websiteUrl',
+          'logoUrl',
+          'primaryColor',
+          'secondaryColor',
+          'accentBgColor',
+          'surfaceBgColor',
+          'stripBgColor',
+          'fontPairing',
+          'cornerStyle',
+          'defaultMode',
+          'tagline'
+        ]) &&
+        theme.websiteUrl is string && theme.websiteUrl.size() <= 240 &&
+        theme.logoUrl is string && theme.logoUrl.size() <= 300 &&
+        isHexColor(theme.primaryColor) &&
+        isHexColor(theme.secondaryColor) &&
+        isHexColor(theme.accentBgColor) &&
+        isHexColor(theme.surfaceBgColor) &&
+        isHexColor(theme.stripBgColor) &&
+        theme.fontPairing in ['jakarta-dm', 'inter-clean', 'editorial-serif', 'industrial-grotesk'] &&
+        theme.cornerStyle in ['sharp', 'rounded', 'pill'] &&
+        theme.defaultMode in ['system', 'light', 'dark'] &&
+        theme.tagline is string && theme.tagline.size() <= 140;
+    }
+
+    function isValidCompany(data, companyId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'licenseNumber', 'region', 'planTier', 'annualRevenueTarget', 'seededDemo', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'name', 'licenseNumber', 'region', 'planTier', 'annualRevenueTarget', 'seededDemo', 'brandTheme', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == companyId &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.licenseNumber is string && data.licenseNumber.size() <= 64 &&
+        data.region is string && data.region.size() <= 100 &&
+        data.planTier in ['Starter', 'Operations', 'Enterprise'] &&
+        data.annualRevenueTarget is number && data.annualRevenueTarget >= 0 &&
+        data.seededDemo is bool &&
+        (!('brandTheme' in data) || isValidBrandTheme(data.brandTheme)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data, companyId, clientId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'organizationName', 'primaryContact', 'email', 'phone', 'billingAddress', 'sector', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'organizationName', 'primaryContact', 'email', 'phone', 'billingAddress', 'sector', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == clientId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.organizationName is string && data.organizationName.size() >= 2 && data.organizationName.size() <= 140 &&
+        data.primaryContact is string && data.primaryContact.size() >= 2 && data.primaryContact.size() <= 100 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.billingAddress is string && data.billingAddress.size() <= 220 &&
+        data.sector in ['Commercial', 'Industrial', 'Residential', 'Civic'] &&
+        data.status in ['active', 'prospect', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLead(data, companyId, leadId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'title', 'clientName', 'contactEmail', 'contactPhone', 'projectType', 'stage', 'estimatedValue', 'probability', 'targetCloseDate', 'notes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'title', 'clientName', 'contactEmail', 'contactPhone', 'projectType', 'stage', 'estimatedValue', 'probability', 'targetCloseDate', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == leadId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 140 &&
+        data.contactEmail is string && data.contactEmail.size() <= 160 &&
+        data.contactPhone is string && data.contactPhone.size() <= 40 &&
+        data.projectType in ['Commercial', 'Industrial', 'Tenant Improvement', 'Civic', 'Residential'] &&
+        data.stage in ['inquiry', 'site-walk', 'estimating', 'bid-submitted', 'won', 'lost'] &&
+        data.estimatedValue is number && data.estimatedValue >= 0 &&
+        data.probability is number && data.probability >= 0 && data.probability <= 100 &&
+        data.targetCloseDate is string && data.targetCloseDate.size() <= 32 &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data, companyId, projectId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'projectCode', 'name', 'clientName', 'siteAddress', 'status', 'contractValue', 'spentToDate', 'progressPct', 'superintendent', 'startDate', 'targetEndDate', 'coverImage', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'projectCode', 'name', 'clientName', 'siteAddress', 'status', 'contractValue', 'spentToDate', 'progressPct', 'superintendent', 'startDate', 'targetEndDate', 'coverImage', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == projectId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.projectCode is string && data.projectCode.size() >= 2 && data.projectCode.size() <= 32 &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 160 &&
+        data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 140 &&
+        data.siteAddress is string && data.siteAddress.size() >= 2 && data.siteAddress.size() <= 220 &&
+        data.status in ['precon', 'active', 'inspection', 'punchlist', 'completed'] &&
+        data.contractValue is number && data.contractValue >= 0 &&
+        data.spentToDate is number && data.spentToDate >= 0 &&
+        data.progressPct is number && data.progressPct >= 0 && data.progressPct <= 100 &&
+        data.superintendent is string && data.superintendent.size() <= 100 &&
+        data.startDate is string && data.startDate.size() <= 32 &&
+        data.targetEndDate is string && data.targetEndDate.size() <= 32 &&
+        data.coverImage is string && data.coverImage.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEstimate(data, companyId, estimateId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'estimateCode', 'title', 'clientName', 'status', 'laborCost', 'materialCost', 'subCost', 'overheadPct', 'totalAmount', 'validUntil', 'scopeSummary', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'estimateCode', 'title', 'clientName', 'status', 'laborCost', 'materialCost', 'subCost', 'overheadPct', 'totalAmount', 'validUntil', 'scopeSummary', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == estimateId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.estimateCode is string && data.estimateCode.size() >= 2 && data.estimateCode.size() <= 32 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 140 &&
+        data.status in ['draft', 'sent', 'approved', 'rejected'] &&
+        data.laborCost is number && data.laborCost >= 0 &&
+        data.materialCost is number && data.materialCost >= 0 &&
+        data.subCost is number && data.subCost >= 0 &&
+        data.overheadPct is number && data.overheadPct >= 0 && data.overheadPct <= 100 &&
+        data.totalAmount is number && data.totalAmount >= 0 &&
+        data.validUntil is string && data.validUntil.size() <= 32 &&
+        data.scopeSummary is string && data.scopeSummary.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubcontractor(data, companyId, subId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'companyName', 'trade', 'contactName', 'email', 'phone', 'licenseNumber', 'insuranceExpiry', 'coiStatus', 'rating', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'companyName', 'trade', 'contactName', 'email', 'phone', 'licenseNumber', 'insuranceExpiry', 'coiStatus', 'rating', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == subId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 140 &&
+        data.trade in ['Structural Steel', 'Concrete', 'MEP', 'Electrical', 'Glazing', 'Roofing', 'Earthwork', 'Finish Carpentry'] &&
+        data.contactName is string && data.contactName.size() >= 2 && data.contactName.size() <= 100 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.licenseNumber is string && data.licenseNumber.size() <= 64 &&
+        data.insuranceExpiry is string && data.insuranceExpiry.size() <= 32 &&
+        data.coiStatus in ['verified', 'expiring', 'expired'] &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFieldLog(data, companyId, logId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'projectId', 'projectName', 'logType', 'title', 'summary', 'weather', 'crewCount', 'status', 'impactAmount', 'logDate', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'projectId', 'projectName', 'logType', 'title', 'summary', 'weather', 'crewCount', 'status', 'impactAmount', 'logDate', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == logId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.projectId) &&
+        data.projectName is string && data.projectName.size() >= 2 && data.projectName.size() <= 160 &&
+        data.logType in ['daily-log', 'rfi', 'change-order', 'safety'] &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.summary is string && data.summary.size() <= 1200 &&
+        data.weather is string && data.weather.size() <= 64 &&
+        data.crewCount is number && data.crewCount >= 0 &&
+        data.status in ['open', 'in-review', 'resolved'] &&
+        data.impactAmount is number &&
+        data.logDate is string && data.logDate.size() <= 32 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubcontractorDoc(data, companyId, docId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'subcontractorId', 'subcontractorName', 'docType', 'fileName', 'fileSizeBytes', 'mimeType', 'policyNumber', 'coverageLimit', 'expirationDate', 'complianceStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'subcontractorId', 'subcontractorName', 'docType', 'fileName', 'fileSizeBytes', 'mimeType', 'policyNumber', 'coverageLimit', 'expirationDate', 'complianceStatus', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.subcontractorId) &&
+        data.subcontractorName is string && data.subcontractorName.size() >= 2 && data.subcontractorName.size() <= 140 &&
+        data.docType in ['COI - General Liability', 'COIDA Letter of Good Standing', 'SARS Tax Clearance / PIN', 'Trade License', 'Safety Plan', 'Workers Comp', 'W-9'] &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180 &&
+        data.fileSizeBytes is number && data.fileSizeBytes >= 0 &&
+        data.mimeType is string && data.mimeType.size() <= 100 &&
+        data.policyNumber is string && data.policyNumber.size() <= 64 &&
+        data.coverageLimit is number && data.coverageLimit >= 0 &&
+        data.expirationDate is string && data.expirationDate.size() <= 32 &&
+        data.complianceStatus in ['verified', 'pending-review', 'expired'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDispatch(data, companyId, dispatchId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'subcontractorId', 'subcontractorName', 'trade', 'projectId', 'projectName', 'scopeTask', 'shiftDate', 'endDate', 'crewSize', 'dispatchStatus', 'notes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'subcontractorId', 'subcontractorName', 'trade', 'projectId', 'projectName', 'scopeTask', 'shiftDate', 'endDate', 'crewSize', 'dispatchStatus', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == dispatchId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.subcontractorId) &&
+        data.subcontractorName is string && data.subcontractorName.size() >= 2 && data.subcontractorName.size() <= 140 &&
+        data.trade in ['Structural Steel', 'Concrete', 'MEP', 'Electrical', 'Glazing', 'Roofing', 'Earthwork', 'Finish Carpentry'] &&
+        isValidId(data.projectId) &&
+        data.projectName is string && data.projectName.size() >= 2 && data.projectName.size() <= 160 &&
+        data.scopeTask is string && data.scopeTask.size() >= 2 && data.scopeTask.size() <= 180 &&
+        data.shiftDate is string && data.shiftDate.size() <= 32 &&
+        data.endDate is string && data.endDate.size() <= 32 &&
+        data.crewSize is number && data.crewSize >= 1 &&
+        data.dispatchStatus in ['scheduled', 'on-site', 'completed', 'delayed'] &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenderProfile(data, companyId, profileId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'csdNumber', 'csdStatus', 'bbbeeLevel', 'cidbGrade', 'cidbCrsNumber', 'cipcRegistrationNumber', 'sarsTaxNumber', 'taxClearancePin', 'taxClearanceExpiry', 'uifReferenceNumber', 'coidaNumber', 'physicalAddress', 'contactPhone', 'primaryProvince', 'coreCapabilities', 'alertEmail', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'csdNumber', 'csdStatus', 'bbbeeLevel', 'cidbGrade', 'cidbCrsNumber', 'cipcRegistrationNumber', 'sarsTaxNumber', 'taxClearancePin', 'taxClearanceExpiry', 'uifReferenceNumber', 'coidaNumber', 'physicalAddress', 'contactPhone', 'primaryProvince', 'coreCapabilities', 'alertEmail', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == profileId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.csdNumber is string && data.csdNumber.size() <= 40 &&
+        data.csdStatus in ['Compliant', 'Pending', 'Non-Compliant'] &&
+        data.bbbeeLevel is number && data.bbbeeLevel >= 1 && data.bbbeeLevel <= 8 &&
+        data.cidbGrade is string && data.cidbGrade.size() <= 32 &&
+        data.cidbCrsNumber is string && data.cidbCrsNumber.size() <= 40 &&
+        data.cipcRegistrationNumber is string && data.cipcRegistrationNumber.size() <= 64 &&
+        data.sarsTaxNumber is string && data.sarsTaxNumber.size() <= 40 &&
+        data.taxClearancePin is string && data.taxClearancePin.size() <= 40 &&
+        data.taxClearanceExpiry is string && data.taxClearanceExpiry.size() <= 32 &&
+        data.uifReferenceNumber is string && data.uifReferenceNumber.size() <= 64 &&
+        data.coidaNumber is string && data.coidaNumber.size() <= 64 &&
+        data.physicalAddress is string && data.physicalAddress.size() <= 220 &&
+        data.contactPhone is string && data.contactPhone.size() <= 40 &&
+        data.primaryProvince is string && data.primaryProvince.size() <= 40 &&
+        data.coreCapabilities is string && data.coreCapabilities.size() <= 400 &&
+        data.alertEmail is string && data.alertEmail.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyDirector(data, companyId, directorId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'fullName', 'idNumber', 'roleTitle', 'shareholdingPct', 'email', 'phone', 'idVerified', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'fullName', 'idNumber', 'roleTitle', 'shareholdingPct', 'email', 'phone', 'idVerified', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == directorId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100 &&
+        data.idNumber is string && data.idNumber.size() <= 40 &&
+        data.roleTitle is string && data.roleTitle.size() <= 64 &&
+        data.shareholdingPct is number && data.shareholdingPct >= 0 && data.shareholdingPct <= 100 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 40 &&
+        data.idVerified is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenderVaultDoc(data, companyId, docId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'docType', 'fileName', 'fileSizeBytes', 'mimeType', 'registrationOrPin', 'issuer', 'expirationDate', 'status', 'ocrNotes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'docType', 'fileName', 'fileSizeBytes', 'mimeType', 'registrationOrPin', 'issuer', 'expirationDate', 'status', 'ocrNotes', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.docType in ['CSD Summary Report', 'CIDB Certificate', 'COIDA Letter of Good Standing', 'UIF Registration / Certificate', 'CIPC Documents', 'Director Certified IDs', 'SARS Tax Compliance / PIN', 'B-BBEE Certificate', 'Tax Clearance PIN', 'CIPC Registration'] &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180 &&
+        data.fileSizeBytes is number && data.fileSizeBytes >= 0 &&
+        data.mimeType is string && data.mimeType.size() <= 100 &&
+        data.registrationOrPin is string && data.registrationOrPin.size() <= 64 &&
+        data.issuer is string && data.issuer.size() <= 120 &&
+        data.expirationDate is string && data.expirationDate.size() <= 32 &&
+        data.status in ['verified', 'expiring', 'expired'] &&
+        data.ocrNotes is string && data.ocrNotes.size() <= 600 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenderOpportunity(data, companyId, tenderId) {
+      return data.keys().hasAll(['id', 'companyId', 'ownerId', 'ocid', 'referenceCode', 'title', 'procuringEntity', 'province', 'category', 'closingDate', 'estimatedValue', 'currency', 'portalUrl', 'workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'ocid', 'referenceCode', 'title', 'procuringEntity', 'province', 'category', 'closingDate', 'estimatedValue', 'currency', 'portalUrl', 'workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == tenderId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.ocid is string && data.ocid.size() <= 128 &&
+        data.referenceCode is string && data.referenceCode.size() >= 1 && data.referenceCode.size() <= 64 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 180 &&
+        data.procuringEntity is string && data.procuringEntity.size() >= 2 && data.procuringEntity.size() <= 160 &&
+        data.province is string && data.province.size() <= 40 &&
+        data.category is string && data.category.size() <= 40 &&
+        data.closingDate is string && data.closingDate.size() <= 32 &&
+        data.estimatedValue is number && data.estimatedValue >= 0 &&
+        data.currency is string && data.currency.size() <= 12 &&
+        data.portalUrl is string && data.portalUrl.size() <= 300 &&
+        data.workflowStatus in ['discovered', 'qualified', 'draft-ready', 'submitted-portal', 'declined'] &&
+        data.qualified is bool &&
+        data.matchScore is number && data.matchScore >= 0 && data.matchScore <= 100 &&
+        data.biddingMethodSuggestion is string && data.biddingMethodSuggestion.size() <= 200 &&
+        data.rationaleSummary is string && data.rationaleSummary.size() <= 1000 &&
+        data.missingDocsSummary is string && data.missingDocsSummary.size() <= 600 &&
+        data.draftCoverLetter is string && data.draftCoverLetter.size() <= 3500 &&
+        data.draftMethodology is string && data.draftMethodology.size() <= 3500 &&
+        data.draftPricingNotes is string && data.draftPricingNotes.size() <= 1500 &&
+        data.reminderEnabled is bool &&
+        data.reminderLeadDays is number && data.reminderLeadDays >= 1 && data.reminderLeadDays <= 30 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessPlan(data, companyId, planId) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'ownerId', 'title', 'planType', 'status', 'planningHorizon', 'targetYear',
+          'executiveSummary', 'companyOverview', 'marketAnalysis', 'servicesAndCompetitiveEdge',
+          'salesAndTenderStrategy', 'operationsAndDelivery', 'teamAndGovernance', 'riskAndCompliancePlan',
+          'year1Revenue', 'year2Revenue', 'year3Revenue', 'grossMarginPct', 'monthlyFixedOverhead',
+          'startupOrCapexBudget', 'fundingRequired', 'workingCapitalMonths', 'milestonesText',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'ownerId', 'title', 'planType', 'status', 'planningHorizon', 'targetYear',
+          'executiveSummary', 'companyOverview', 'marketAnalysis', 'servicesAndCompetitiveEdge',
+          'salesAndTenderStrategy', 'operationsAndDelivery', 'teamAndGovernance', 'riskAndCompliancePlan',
+          'year1Revenue', 'year2Revenue', 'year3Revenue', 'grossMarginPct', 'monthlyFixedOverhead',
+          'startupOrCapexBudget', 'fundingRequired', 'workingCapitalMonths', 'milestonesText',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == planId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.planType in ['annual-growth', 'bank-funding', 'tender-expansion', 'cidb-upgrade', 'custom'] &&
+        data.status in ['draft', 'in-review', 'approved'] &&
+        data.planningHorizon in ['1-year', '3-year', '5-year'] &&
+        data.targetYear is string && data.targetYear.size() >= 4 && data.targetYear.size() <= 12 &&
+        data.executiveSummary is string && data.executiveSummary.size() <= 2500 &&
+        data.companyOverview is string && data.companyOverview.size() <= 2500 &&
+        data.marketAnalysis is string && data.marketAnalysis.size() <= 2500 &&
+        data.servicesAndCompetitiveEdge is string && data.servicesAndCompetitiveEdge.size() <= 2500 &&
+        data.salesAndTenderStrategy is string && data.salesAndTenderStrategy.size() <= 2500 &&
+        data.operationsAndDelivery is string && data.operationsAndDelivery.size() <= 2500 &&
+        data.teamAndGovernance is string && data.teamAndGovernance.size() <= 2000 &&
+        data.riskAndCompliancePlan is string && data.riskAndCompliancePlan.size() <= 2000 &&
+        data.year1Revenue is number && data.year1Revenue >= 0 &&
+        data.year2Revenue is number && data.year2Revenue >= 0 &&
+        data.year3Revenue is number && data.year3Revenue >= 0 &&
+        data.grossMarginPct is number && data.grossMarginPct >= 0 && data.grossMarginPct <= 100 &&
+        data.monthlyFixedOverhead is number && data.monthlyFixedOverhead >= 0 &&
+        data.startupOrCapexBudget is number && data.startupOrCapexBudget >= 0 &&
+        data.fundingRequired is number && data.fundingRequired >= 0 &&
+        data.workingCapitalMonths is number && data.workingCapitalMonths >= 0 && data.workingCapitalMonths <= 36 &&
+        data.milestonesText is string && data.milestonesText.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProjectMilestone(data, companyId, milestoneId) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'ownerId', 'projectId', 'projectName', 'phase', 'title',
+          'sequenceOrder', 'status', 'progressPct', 'dueDate', 'assignee', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'ownerId', 'projectId', 'projectName', 'phase', 'title',
+          'sequenceOrder', 'status', 'progressPct', 'dueDate', 'assignee', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == milestoneId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.projectId) &&
+        data.projectName is string && data.projectName.size() >= 2 && data.projectName.size() <= 160 &&
+        data.phase in ['planning', 'permitting', 'site-prep', 'foundation', 'framing', 'mep-rough-in', 'exterior', 'finishing', 'inspection', 'handover', 'custom'] &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.sequenceOrder is number && data.sequenceOrder >= 0 && data.sequenceOrder <= 100 &&
+        data.status in ['not-started', 'in-progress', 'delayed', 'completed'] &&
+        data.progressPct is number && data.progressPct >= 0 && data.progressPct <= 100 &&
+        data.dueDate is string && data.dueDate.size() <= 32 &&
+        data.assignee is string && data.assignee.size() <= 100 &&
+        data.notes is string && data.notes.size() <= 600 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================
+    // Collection Match Rules
+    // =========================================================
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isBootstrappedAdmin());
+      allow list: if isBootstrappedAdmin() && existing().uid is string;
+      allow create: if isBootstrappedAdmin() && isValidId(adminId) && isValidAdmin(incoming()) && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminId);
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && existing().uid is string;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUser(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().role == 'owner' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'activeCompanyId', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    match /companies/{companyId} {
+      allow get: if isSignedIn() && isValidId(companyId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(companyId) &&
+        isValidCompany(incoming(), companyId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(companyId) &&
+        isValidCompany(incoming(), companyId) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'licenseNumber', 'region', 'annualRevenueTarget', 'seededDemo', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['planTier', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['brandTheme', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(companyId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      match /clients/{clientId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(clientId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(clientId) &&
+          isValidClient(incoming(), companyId, clientId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(clientId) &&
+          isValidClient(incoming(), companyId, clientId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['organizationName', 'primaryContact', 'email', 'phone', 'billingAddress', 'sector', 'status', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(clientId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /leads/{leadId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(leadId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(leadId) &&
+          isValidLead(incoming(), companyId, leadId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(leadId) &&
+          isValidLead(incoming(), companyId, leadId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              !(existing().stage in ['won', 'lost']) && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'probability', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['title', 'clientName', 'contactEmail', 'contactPhone', 'projectType', 'stage', 'estimatedValue', 'probability', 'targetCloseDate', 'notes', 'updatedAt'])
+              )
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(leadId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /projects/{projectId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(projectId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(projectId) &&
+          isValidProject(incoming(), companyId, projectId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(projectId) &&
+          isValidProject(incoming(), companyId, projectId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              existing().status != 'completed' && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progressPct', 'spentToDate', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['projectCode', 'name', 'clientName', 'siteAddress', 'status', 'contractValue', 'spentToDate', 'progressPct', 'superintendent', 'startDate', 'targetEndDate', 'coverImage', 'updatedAt'])
+              )
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(projectId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /estimates/{estimateId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(estimateId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(estimateId) &&
+          isValidEstimate(incoming(), companyId, estimateId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(estimateId) &&
+          isValidEstimate(incoming(), companyId, estimateId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              !(existing().status in ['approved', 'rejected']) && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['estimateCode', 'title', 'clientName', 'status', 'laborCost', 'materialCost', 'subCost', 'overheadPct', 'totalAmount', 'validUntil', 'scopeSummary', 'updatedAt'])
+              )
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(estimateId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /subcontractors/{subId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(subId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(subId) &&
+          isValidSubcontractor(incoming(), companyId, subId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(subId) &&
+          isValidSubcontractor(incoming(), companyId, subId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['coiStatus', 'insuranceExpiry', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'trade', 'contactName', 'email', 'phone', 'licenseNumber', 'insuranceExpiry', 'coiStatus', 'rating', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(subId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /subcontractorDocs/{docId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(docId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(docId) &&
+          isValidSubcontractorDoc(incoming(), companyId, docId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId)) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/subcontractors/$(incoming().subcontractorId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/subcontractors/$(incoming().subcontractorId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(docId) &&
+          isValidSubcontractorDoc(incoming(), companyId, docId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().subcontractorId == existing().subcontractorId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['complianceStatus', 'expirationDate', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(docId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /dispatches/{dispatchId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(dispatchId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(dispatchId) &&
+          isValidDispatch(incoming(), companyId, dispatchId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId)) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/subcontractors/$(incoming().subcontractorId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/subcontractors/$(incoming().subcontractorId))
+          ) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(dispatchId) &&
+          isValidDispatch(incoming(), companyId, dispatchId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().subcontractorId == existing().subcontractorId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              existing().dispatchStatus != 'completed' && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['dispatchStatus', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['subcontractorName', 'trade', 'projectName', 'scopeTask', 'shiftDate', 'endDate', 'crewSize', 'dispatchStatus', 'notes', 'updatedAt'])
+              )
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(dispatchId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /dailyLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(logId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(logId) &&
+          isValidFieldLog(incoming(), companyId, logId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId)) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(logId) &&
+          isValidFieldLog(incoming(), companyId, logId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              existing().status != 'resolved' && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['projectName', 'logType', 'title', 'summary', 'weather', 'crewCount', 'status', 'impactAmount', 'logDate', 'updatedAt'])
+              )
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(logId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /tenderProfiles/{profileId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(profileId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(profileId) &&
+          isValidTenderProfile(incoming(), companyId, profileId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(profileId) &&
+          isValidTenderProfile(incoming(), companyId, profileId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['csdNumber', 'csdStatus', 'bbbeeLevel', 'cidbGrade', 'cidbCrsNumber', 'cipcRegistrationNumber', 'sarsTaxNumber', 'taxClearancePin', 'taxClearanceExpiry', 'uifReferenceNumber', 'coidaNumber', 'physicalAddress', 'contactPhone', 'primaryProvince', 'coreCapabilities', 'alertEmail', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(profileId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /tenderDocs/{docId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(docId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(docId) &&
+          isValidTenderVaultDoc(incoming(), companyId, docId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(docId) &&
+          isValidTenderVaultDoc(incoming(), companyId, docId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expirationDate', 'registrationOrPin', 'ocrNotes', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(docId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /tenderOpportunities/{tenderId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(tenderId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(tenderId) &&
+          isValidTenderOpportunity(incoming(), companyId, tenderId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(tenderId) &&
+          isValidTenderOpportunity(incoming(), companyId, tenderId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              !(existing().workflowStatus in ['submitted-portal', 'declined']) && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'reminderEnabled', 'reminderLeadDays', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'updatedAt'])
+              )
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(tenderId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /companyDirectors/{directorId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(directorId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(directorId) &&
+          isValidCompanyDirector(incoming(), companyId, directorId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(directorId) &&
+          isValidCompanyDirector(incoming(), companyId, directorId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'idNumber', 'roleTitle', 'shareholdingPct', 'email', 'phone', 'idVerified', 'updatedAt'])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(directorId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /businessPlans/{planId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(planId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(planId) &&
+          isValidBusinessPlan(incoming(), companyId, planId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId));
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(planId) &&
+          isValidBusinessPlan(incoming(), companyId, planId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'planType', 'status', 'planningHorizon', 'targetYear',
+              'executiveSummary', 'companyOverview', 'marketAnalysis', 'servicesAndCompetitiveEdge',
+              'salesAndTenderStrategy', 'operationsAndDelivery', 'teamAndGovernance', 'riskAndCompliancePlan',
+              'year1Revenue', 'year2Revenue', 'year3Revenue', 'grossMarginPct', 'monthlyFixedOverhead',
+              'startupOrCapexBudget', 'fundingRequired', 'workingCapitalMonths', 'milestonesText',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(planId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /projectMilestones/{milestoneId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(milestoneId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(milestoneId) &&
+          isValidProjectMilestone(incoming(), companyId, milestoneId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId)) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(milestoneId) &&
+          isValidProjectMilestone(incoming(), companyId, milestoneId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['progressPct', 'status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'projectName', 'phase', 'title', 'sequenceOrder', 'status',
+              'progressPct', 'dueDate', 'assignee', 'notes', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(milestoneId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+    }
+  }
+}
