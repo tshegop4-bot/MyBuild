@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -6,14 +6,17 @@ import {
   Download,
   Edit2,
   FileCheck2,
+  FileText,
   FileUp,
   Plus,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UploadCloud,
   Users,
 } from 'lucide-react';
 import {
+  BusinessPlan,
   Company,
   CompanyDirector,
   MANDATORY_COMPLIANCE_DOCS,
@@ -28,11 +31,25 @@ import {
   VALIDATION_LIMITS,
 } from '../../types/crm';
 import {
+  COMPLIANCE_FILE_ACCEPT,
+  formatUserFacingError,
+  isSupportedComplianceMime,
+  MAX_OCR_FILE_BYTES,
+  resolveComplianceMimeType,
+} from '../../lib/documentUtils';
+import {
   deleteComplianceFileBlob,
   getComplianceFileBlob,
   storeComplianceFileBlob,
 } from '../../services/fileVault';
 import { verifyComplianceDocumentOcr } from '../../services/tenderApi';
+import {
+  BusinessPlanImportModal,
+  getBusinessPlanVaultKey,
+  LinkedBusinessPlanMeta,
+  readLinkedBusinessPlanMeta,
+  writeLinkedBusinessPlanMeta,
+} from '../company/BusinessPlanImportModal';
 import { Modal } from '../ui/Modal';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusText } from '../ui/StatusText';
@@ -43,6 +60,7 @@ interface CompanyProfileViewProps {
   tenderProfiles: TenderComplianceProfile[];
   tenderDocs: TenderVaultDocument[];
   companyDirectors: CompanyDirector[];
+  businessPlans: BusinessPlan[];
   onUpdateCompany: (input: {
     name: string;
     licenseNumber: string;
@@ -50,7 +68,7 @@ interface CompanyProfileViewProps {
     annualRevenueTarget: number;
   }) => Promise<void>;
   onSaveProfile: (
-    data: Omit<TenderComplianceProfile, 'id' | 'companyId' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+    data: Partial<Omit<TenderComplianceProfile, 'id' | 'companyId' | 'ownerId' | 'createdAt' | 'updatedAt'>>,
     existingId?: string,
   ) => Promise<string>;
   onSaveVaultDoc: (
@@ -66,6 +84,11 @@ interface CompanyProfileViewProps {
     existingId?: string,
   ) => Promise<string>;
   onDeleteDirector: (directorId: string) => Promise<void>;
+  onSaveBusinessPlan: (
+    data: Omit<BusinessPlan, 'id' | 'companyId' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+    existingId?: string,
+  ) => Promise<string>;
+  onOpenBusinessPlanBuilder?: () => void;
   externalCreateOpen?: boolean;
   onCloseExternalCreate?: () => void;
 }
@@ -133,6 +156,7 @@ export function CompanyProfileView({
   tenderProfiles,
   tenderDocs,
   companyDirectors,
+  businessPlans,
   onUpdateCompany,
   onSaveProfile,
   onSaveVaultDoc,
@@ -140,11 +164,23 @@ export function CompanyProfileView({
   onDeleteVaultDoc,
   onSaveDirector,
   onDeleteDirector,
+  onSaveBusinessPlan,
+  onOpenBusinessPlanBuilder,
   externalCreateOpen,
   onCloseExternalCreate,
 }: CompanyProfileViewProps) {
   const [activeTab, setActiveTab] = useState<'documents' | 'profile' | 'directors'>('documents');
   const existingProfile = tenderProfiles[0] || null;
+  const [bpModalOpen, setBpModalOpen] = useState(false);
+  const [linkedBpMeta, setLinkedBpMeta] = useState<LinkedBusinessPlanMeta | null>(() =>
+    readLinkedBusinessPlanMeta(company.id),
+  );
+  const [bpSuccessMsg, setBpSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLinkedBpMeta(readLinkedBusinessPlanMeta(company.id));
+    setBpSuccessMsg(null);
+  }, [company.id]);
 
   // Combined Company + Statutory Registration Form
   const [profileForm, setProfileForm] = useState({
@@ -207,11 +243,13 @@ export function CompanyProfileView({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [ocrScanning, setOcrScanning] = useState(false);
+  const [ocrNotice, setOcrNotice] = useState<string | null>(null);
   const [docSaving, setDocSaving] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [deleteDocTarget, setDeleteDocTarget] = useState<TenderVaultDocument | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const ocrAbortRef = useRef<AbortController | null>(null);
 
   const [docForm, setDocForm] = useState({
     docType: 'CSD Summary Report' as TenderDocType,
@@ -222,18 +260,44 @@ export function CompanyProfileView({
     ocrNotes: '',
   });
 
+  const cancelOcrScan = () => {
+    if (ocrAbortRef.current) {
+      ocrAbortRef.current.abort();
+      ocrAbortRef.current = null;
+    }
+    setOcrScanning(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      ocrAbortRef.current?.abort();
+    };
+  }, []);
+
   useEffect(() => {
     if (externalCreateOpen) {
+      cancelOcrScan();
       setSelectedFile(null);
       setDocError(null);
+      setOcrNotice(null);
+      setDocForm({
+        docType: 'CSD Summary Report',
+        registrationOrPin: '',
+        issuer: 'National Treasury',
+        expirationDate: isoOffset(365),
+        status: 'verified',
+        ocrNotes: '',
+      });
       setDocModalOpen(true);
     }
   }, [externalCreateOpen]);
 
   const closeDocModal = () => {
+    cancelOcrScan();
     setDocModalOpen(false);
     setSelectedFile(null);
     setDocError(null);
+    setOcrNotice(null);
     onCloseExternalCreate?.();
   };
 
@@ -290,8 +354,10 @@ export function CompanyProfileView({
   }, [tenderDocs, mandatoryChecklist]);
 
   const openUploadForRequirement = (req?: MandatoryComplianceRequirement) => {
+    cancelOcrScan();
     setSelectedFile(null);
     setDocError(null);
+    setOcrNotice(null);
     setDocForm({
       docType: req?.uploadDocType || 'CSD Summary Report',
       registrationOrPin: '',
@@ -304,54 +370,95 @@ export function CompanyProfileView({
   };
 
   const runOcrScan = async (file: File, expectedType: TenderDocType) => {
-    if (file.size > 5.5 * 1024 * 1024) {
-      setDocError('File exceeds 5.5MB AI OCR verification limit. Choose a smaller PDF or image.');
+    cancelOcrScan();
+    const resolvedMime = resolveComplianceMimeType(file.name, file.type);
+    if (!isSupportedComplianceMime(resolvedMime)) {
+      setOcrNotice(
+        'Unsupported file format for AI OCR. Please upload a PDF, PNG, JPG, or WEBP document.',
+      );
       return;
     }
+    if (file.size === 0) {
+      setDocError('The selected file is empty (0 bytes). Choose a valid document.');
+      return;
+    }
+    if (file.size > MAX_OCR_FILE_BYTES) {
+      setOcrNotice(
+        'File exceeds the 5.5MB AI OCR auto-read limit. You can still save it now by entering details manually.',
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
     setOcrScanning(true);
     setDocError(null);
+    setOcrNotice(null);
+
     try {
       const base64Data = await fileToBase64(file);
-      const { verification } = await verifyComplianceDocumentOcr({
-        fileName: file.name,
-        mimeType: file.type || 'application/pdf',
-        base64Data,
-        expectedDocType: expectedType,
-      });
+      if (controller.signal.aborted) return;
 
-      const expiry = /^\d{4}-\d{2}-\d{2}$/.test(verification.expiryDate)
-        ? verification.expiryDate
-        : docForm.expirationDate;
-
-      const computedStatus: TenderDocStatus = !verification.isComplete
-        ? 'expiring'
-        : computeDocStatusFromExpiry(expiry);
-
-      setDocForm((prev) => ({
-        ...prev,
-        registrationOrPin: verification.registrationOrPin || prev.registrationOrPin,
-        issuer: verification.issuer || prev.issuer,
-        expirationDate: expiry,
-        status: computedStatus,
-        ocrNotes: verification.verificationNotes || '',
-      }));
-    } catch (err) {
-      setDocError(
-        err instanceof Error
-          ? `OCR verification note: ${err.message}. You can still save with manual details.`
-          : 'OCR verification failed.',
+      const { verification } = await verifyComplianceDocumentOcr(
+        {
+          fileName: file.name,
+          mimeType: resolvedMime,
+          base64Data,
+          expectedDocType: expectedType,
+        },
+        controller.signal,
       );
+      if (controller.signal.aborted) return;
+
+      setDocForm((prev) => {
+        const expiry = /^\d{4}-\d{2}-\d{2}$/.test(verification.expiryDate)
+          ? verification.expiryDate
+          : prev.expirationDate;
+        const computedStatus: TenderDocStatus = !verification.isComplete
+          ? 'expiring'
+          : computeDocStatusFromExpiry(expiry);
+        return {
+          ...prev,
+          registrationOrPin: verification.registrationOrPin || prev.registrationOrPin,
+          issuer: verification.issuer || prev.issuer,
+          expirationDate: expiry,
+          status: computedStatus,
+          ocrNotes: verification.verificationNotes || prev.ocrNotes,
+        };
+      });
+      setOcrNotice(
+        verification.isComplete
+          ? 'AI OCR extracted document details. Review and click Save Document.'
+          : 'AI OCR scanned the file with notes. Please double-check fields before saving.',
+      );
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const msg = formatUserFacingError(err, 'AI OCR is temporarily unavailable.');
+      setOcrNotice(`Auto-read unavailable (${msg}). You can still save this document with manual details.`);
     } finally {
-      setOcrScanning(false);
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+        setOcrScanning(false);
+      }
     }
   };
 
   const handleSelectVaultFile = async (file: File | null) => {
-    setSelectedFile(file);
+    cancelOcrScan();
     setDocError(null);
-    if (file) {
-      await runOcrScan(file, docForm.docType);
+    setOcrNotice(null);
+    if (!file) {
+      setSelectedFile(null);
+      return;
     }
+    const resolvedMime = resolveComplianceMimeType(file.name, file.type);
+    if (!isSupportedComplianceMime(resolvedMime)) {
+      setSelectedFile(null);
+      setDocError('Unsupported document format. Please select a PDF, PNG, JPG, or WEBP file.');
+      return;
+    }
+    setSelectedFile(file);
+    await runOcrScan(file, docForm.docType);
   };
 
   const handleUploadVaultDoc = async (e: React.FormEvent) => {
@@ -360,14 +467,20 @@ export function CompanyProfileView({
       setDocError('Select or drop a PDF/image compliance document first.');
       return;
     }
+    const resolvedMime = resolveComplianceMimeType(selectedFile.name, selectedFile.type);
+    if (!isSupportedComplianceMime(resolvedMime)) {
+      setDocError('Unsupported document format. Please select a PDF, PNG, JPG, or WEBP file.');
+      return;
+    }
+    cancelOcrScan();
     setDocSaving(true);
     setDocError(null);
     try {
       const docId = await onSaveVaultDoc({
         docType: docForm.docType,
-        fileName: selectedFile.name,
+        fileName: selectedFile.name || 'compliance-document.pdf',
         fileSizeBytes: selectedFile.size,
-        mimeType: selectedFile.type || 'application/pdf',
+        mimeType: resolvedMime,
         registrationOrPin: docForm.registrationOrPin.trim(),
         issuer: docForm.issuer.trim() || 'Issuing Authority',
         expirationDate: docForm.expirationDate,
@@ -377,7 +490,7 @@ export function CompanyProfileView({
       await storeComplianceFileBlob(docId, selectedFile);
       closeDocModal();
     } catch (err) {
-      setDocError(err instanceof Error ? err.message : 'Unable to save compliance document.');
+      setDocError(formatUserFacingError(err, 'Unable to save compliance document.'));
     } finally {
       setDocSaving(false);
     }
@@ -619,6 +732,33 @@ export function CompanyProfileView({
         </div>
       )}
 
+      {bpSuccessMsg && (
+        <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded-xl px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>{bpSuccessMsg}</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            {onOpenBusinessPlanBuilder && (
+              <button
+                type="button"
+                onClick={onOpenBusinessPlanBuilder}
+                className="font-semibold underline whitespace-nowrap"
+              >
+                Open Business Plan Builder
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBpSuccessMsg(null)}
+              className="font-medium hover:underline whitespace-nowrap"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Sub-Navigation Tabs */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
         <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 p-1 rounded-lg border border-slate-200 dark:border-slate-800 overflow-x-auto max-w-full">
@@ -659,27 +799,38 @@ export function CompanyProfileView({
           })}
         </div>
 
-        {activeTab === 'documents' && (
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => openUploadForRequirement()}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap shrink-0"
+            onClick={() => setBpModalOpen(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
           >
-            <FileUp className="w-4 h-4" />
-            <span>Upload Compliance Document</span>
+            <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <span>Import Business Plan</span>
           </button>
-        )}
 
-        {activeTab === 'directors' && (
-          <button
-            type="button"
-            onClick={openCreateDirector}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Director</span>
-          </button>
-        )}
+          {activeTab === 'documents' && (
+            <button
+              type="button"
+              onClick={() => openUploadForRequirement()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap shrink-0"
+            >
+              <FileUp className="w-4 h-4" />
+              <span>Upload Compliance Document</span>
+            </button>
+          )}
+
+          {activeTab === 'directors' && (
+            <button
+              type="button"
+              onClick={openCreateDirector}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Director</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* =========================================================
@@ -694,7 +845,7 @@ export function CompanyProfileView({
                   Mandatory Company &amp; Tender Compliance Checklist
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  All 7 statutory South African documents are required for bid qualification and contractor onboarding. Gemini AI OCR verifies PINs, registration numbers, and expiry dates automatically.
+                  All {MANDATORY_COMPLIANCE_DOCS.length} statutory South African documents are required for bid qualification and contractor onboarding. Gemini AI OCR verifies PINs, registration numbers, and expiry dates automatically.
                 </p>
               </div>
               <span className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums shrink-0">
@@ -841,12 +992,12 @@ export function CompanyProfileView({
             </div>
           </div>
 
-          {/* Supporting / Additional Vault Documents (e.g., B-BBEE Certificate or duplicate versions) */}
+          {/* Supporting / Additional Vault Documents (e.g., extra versions or legacy uploads) */}
           {additionalDocs.length > 0 && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Additional Compliance &amp; Preference Certificates ({additionalDocs.length})
+                  Additional Uploaded Documents ({additionalDocs.length})
                 </h3>
               </div>
               <div className="overflow-x-auto">
@@ -917,10 +1068,97 @@ export function CompanyProfileView({
           TAB 2: COMPANY STATUTORY PROFILE
          ========================================================= */}
       {activeTab === 'profile' && (
-        <form
-          onSubmit={handleSaveProfile}
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6 max-w-5xl"
-        >
+        <div className="space-y-5 max-w-5xl">
+          {/* Linked Business Plan Integration Card */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="p-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-400 shrink-0">
+                <FileText className="w-5 h-5" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Business Plan Profile Integration
+                </h2>
+                {linkedBpMeta ? (
+                  <p className="text-xs text-slate-600 dark:text-slate-300 break-words">
+                    Linked file: <strong className="font-medium text-slate-900 dark:text-white">{linkedBpMeta.fileName}</strong>{' '}
+                    ({Math.max(1, Math.round(linkedBpMeta.fileSizeBytes / 1024))} KB) · Uploaded{' '}
+                    {linkedBpMeta.uploadedAt.slice(0, 10)}
+                    {linkedBpMeta.syncedFieldsCount > 0
+                      ? ` · ${linkedBpMeta.syncedFieldsCount} profile item${linkedBpMeta.syncedFieldsCount === 1 ? '' : 's'} synced`
+                      : ''}
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Upload a PDF, image, TXT, MD, or CSV business plan to auto-fill statutory fields, directors, capabilities, and revenue targets—and sync directly into your Business Plan Builder.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {linkedBpMeta && (
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const blob = await getComplianceFileBlob(getBusinessPlanVaultKey(company.id));
+                      if (!blob) {
+                        setGlobalError(
+                          `Local binary for "${linkedBpMeta.fileName}" is stored on the browser where it was uploaded.`,
+                        );
+                        return;
+                      }
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = linkedBpMeta.fileName;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteComplianceFileBlob(getBusinessPlanVaultKey(company.id));
+                      writeLinkedBusinessPlanMeta(company.id, null);
+                      setLinkedBpMeta(null);
+                    }}
+                    aria-label="Remove linked business plan file"
+                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </>
+              )}
+              {onOpenBusinessPlanBuilder && (linkedBpMeta?.planId || businessPlans.length > 0) && (
+                <button
+                  type="button"
+                  onClick={onOpenBusinessPlanBuilder}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Open Builder
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setBpModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                <span>{linkedBpMeta ? 'Replace Plan' : 'Upload Business Plan'}</span>
+              </button>
+            </div>
+          </div>
+
+          <form
+            onSubmit={handleSaveProfile}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6"
+          >
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
               Registered Construction Company Profile &amp; Statutory Numbers
@@ -1206,6 +1444,7 @@ export function CompanyProfileView({
             </button>
           </div>
         </form>
+        </div>
       )}
 
       {/* =========================================================
@@ -1378,9 +1617,13 @@ export function CompanyProfileView({
                 <span>{ocrScanning ? 'Running AI OCR...' : selectedFile ? 'Change File' : 'Browse File'}</span>
                 <input
                   type="file"
-                  accept=".pdf,image/png,image/jpeg,image/webp"
+                  accept={COMPLIANCE_FILE_ACCEPT}
                   className="hidden"
-                  onChange={(e) => void handleSelectVaultFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    const nextFile = e.target.files?.[0] || null;
+                    e.target.value = '';
+                    void handleSelectVaultFile(nextFile);
+                  }}
                 />
               </label>
               {selectedFile && !ocrScanning && (
@@ -1472,6 +1715,12 @@ export function CompanyProfileView({
             />
           </div>
 
+          {ocrNotice && (
+            <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-lg px-3 py-2">
+              {ocrNotice}
+            </p>
+          )}
+
           {docError && (
             <p className="text-xs text-red-700 dark:text-red-400" role="alert">
               {docError}
@@ -1488,10 +1737,10 @@ export function CompanyProfileView({
             </button>
             <button
               type="submit"
-              disabled={docSaving || ocrScanning}
+              disabled={docSaving}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60"
             >
-              {docSaving ? 'Saving...' : 'Save Document'}
+              {docSaving ? 'Saving...' : ocrScanning ? 'Save Document Now' : 'Save Document'}
             </button>
           </div>
         </form>
@@ -1690,6 +1939,23 @@ export function CompanyProfileView({
           } finally {
             setActionBusy(false);
           }
+        }}
+      />
+      <BusinessPlanImportModal
+        open={bpModalOpen}
+        onClose={() => setBpModalOpen(false)}
+        company={company}
+        existingProfile={existingProfile}
+        companyDirectors={companyDirectors}
+        businessPlans={businessPlans}
+        onUpdateCompany={onUpdateCompany}
+        onSaveProfile={onSaveProfile}
+        onSaveDirector={onSaveDirector}
+        onSaveBusinessPlan={onSaveBusinessPlan}
+        onImported={(meta, summary) => {
+          setLinkedBpMeta(meta);
+          setBpSuccessMsg(summary);
+          setActiveTab('profile');
         }}
       />
     </div>

@@ -835,6 +835,11 @@
         "draftPricingNotes": { "type": "string", "maxLength": 1500 },
         "reminderEnabled": { "type": "boolean" },
         "reminderLeadDays": { "type": "number" },
+        "enquiryContactName": { "type": "string", "maxLength": 120 },
+        "enquiryContactEmail": { "type": "string", "maxLength": 160 },
+        "enquiryContactPhone": { "type": "string", "maxLength": 40 },
+        "briefingSession": { "type": "boolean" },
+        "briefingSessionDate": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -974,6 +979,196 @@
         }
       },
       "required": ["id", "companyId", "ownerId", "projectId", "projectName", "phase", "title", "sequenceOrder", "status", "progressPct", "dueDate", "assignee", "notes", "createdAt", "updatedAt"]
+    },
+    "ProjectExpense": {
+      "title": "ProjectExpense",
+      "description": "Construction project material cost, subcontractor invoice, labor, equipment, or overhead expense with optional invoice file metadata.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "enum": ["material", "subcontractor", "labor", "equipment", "overhead"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "vendorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "subcontractorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "expenseDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "unitCost": {
+          "type": "number"
+        },
+        "amount": {
+          "type": "number"
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "paid", "disputed"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "hasAttachment": {
+          "type": "boolean"
+        },
+        "invoiceFileName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "invoiceFileSizeBytes": {
+          "type": "number"
+        },
+        "invoiceMimeType": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "projectId", "projectName", "category", "description", "vendorName", "subcontractorId", "invoiceNumber", "expenseDate", "dueDate", "quantity", "unit", "unitCost", "amount", "paymentStatus", "notes", "hasAttachment", "invoiceFileName", "invoiceFileSizeBytes", "invoiceMimeType", "createdAt", "updatedAt"]
+    },
+    "ProjectBudget": {
+      "title": "ProjectBudget",
+      "description": "Category-level estimated budget for a construction project used to compare against actual expenses.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "materialBudget": {
+          "type": "number"
+        },
+        "subcontractorBudget": {
+          "type": "number"
+        },
+        "laborBudget": {
+          "type": "number"
+        },
+        "equipmentBudget": {
+          "type": "number"
+        },
+        "overheadBudget": {
+          "type": "number"
+        },
+        "contingencyPct": {
+          "type": "number"
+        },
+        "totalEstimatedBudget": {
+          "type": "number"
+        },
+        "sourceEstimateId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "sourceEstimateCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "companyId", "ownerId", "projectId", "projectName", "materialBudget", "subcontractorBudget", "laborBudget", "equipmentBudget", "overheadBudget", "contingencyPct", "totalEstimatedBudget", "sourceEstimateId", "sourceEstimateCode", "notes", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1040,6 +1235,14 @@
     "/companies/{companyId}/projectMilestones/{milestoneId}": {
       "schema": { "$ref": "#/entities/ProjectMilestone" },
       "description": "Construction phase milestones with progress tracking and due dates linked to a parent project."
+    },
+    "/companies/{companyId}/projectExpenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/ProjectExpense" },
+      "description": "Project material costs, subcontractor invoices, labor, equipment, and overhead expenses."
+    },
+    "/companies/{companyId}/projectBudgets/{budgetId}": {
+      "schema": { "$ref": "#/entities/ProjectBudget" },
+      "description": "Per-project category estimated budgets for budget-vs-actual variance tracking."
     }
   }
 }

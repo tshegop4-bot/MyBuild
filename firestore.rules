@@ -367,7 +367,7 @@ service cloud.firestore {
 
     function isValidTenderOpportunity(data, companyId, tenderId) {
       return data.keys().hasAll(['id', 'companyId', 'ownerId', 'ocid', 'referenceCode', 'title', 'procuringEntity', 'province', 'category', 'closingDate', 'estimatedValue', 'currency', 'portalUrl', 'workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'ocid', 'referenceCode', 'title', 'procuringEntity', 'province', 'category', 'closingDate', 'estimatedValue', 'currency', 'portalUrl', 'workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'companyId', 'ownerId', 'ocid', 'referenceCode', 'title', 'procuringEntity', 'province', 'category', 'closingDate', 'estimatedValue', 'currency', 'portalUrl', 'workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'enquiryContactName', 'enquiryContactEmail', 'enquiryContactPhone', 'briefingSession', 'briefingSessionDate', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) && data.id == tenderId &&
         isValidId(data.companyId) && data.companyId == companyId &&
         isValidId(data.ownerId) &&
@@ -392,6 +392,11 @@ service cloud.firestore {
         data.draftPricingNotes is string && data.draftPricingNotes.size() <= 1500 &&
         data.reminderEnabled is bool &&
         data.reminderLeadDays is number && data.reminderLeadDays >= 1 && data.reminderLeadDays <= 30 &&
+        (!('enquiryContactName' in data) || (data.enquiryContactName is string && data.enquiryContactName.size() <= 120)) &&
+        (!('enquiryContactEmail' in data) || (data.enquiryContactEmail is string && data.enquiryContactEmail.size() <= 160)) &&
+        (!('enquiryContactPhone' in data) || (data.enquiryContactPhone is string && data.enquiryContactPhone.size() <= 40)) &&
+        (!('briefingSession' in data) || data.briefingSession is bool) &&
+        (!('briefingSessionDate' in data) || (data.briefingSessionDate is string && data.briefingSessionDate.size() <= 32)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -466,6 +471,79 @@ service cloud.firestore {
         data.dueDate is string && data.dueDate.size() <= 32 &&
         data.assignee is string && data.assignee.size() <= 100 &&
         data.notes is string && data.notes.size() <= 600 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProjectExpense(data, companyId, expenseId) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'ownerId', 'projectId', 'projectName', 'category',
+          'description', 'vendorName', 'subcontractorId', 'invoiceNumber',
+          'expenseDate', 'dueDate', 'quantity', 'unit', 'unitCost', 'amount',
+          'paymentStatus', 'notes', 'hasAttachment', 'invoiceFileName',
+          'invoiceFileSizeBytes', 'invoiceMimeType', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'ownerId', 'projectId', 'projectName', 'category',
+          'description', 'vendorName', 'subcontractorId', 'invoiceNumber',
+          'expenseDate', 'dueDate', 'quantity', 'unit', 'unitCost', 'amount',
+          'paymentStatus', 'notes', 'hasAttachment', 'invoiceFileName',
+          'invoiceFileSizeBytes', 'invoiceMimeType', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == expenseId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.projectId) &&
+        data.projectName is string && data.projectName.size() >= 2 && data.projectName.size() <= 160 &&
+        data.category in ['material', 'subcontractor', 'labor', 'equipment', 'overhead'] &&
+        data.description is string && data.description.size() >= 2 && data.description.size() <= 160 &&
+        data.vendorName is string && data.vendorName.size() >= 1 && data.vendorName.size() <= 140 &&
+        data.subcontractorId is string && data.subcontractorId.size() <= 128 && data.subcontractorId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.invoiceNumber is string && data.invoiceNumber.size() <= 64 &&
+        data.expenseDate is string && data.expenseDate.size() <= 32 &&
+        data.dueDate is string && data.dueDate.size() <= 32 &&
+        data.quantity is number && data.quantity >= 0 &&
+        data.unit is string && data.unit.size() <= 32 &&
+        data.unitCost is number && data.unitCost >= 0 &&
+        data.amount is number && data.amount >= 0 &&
+        data.paymentStatus in ['pending', 'approved', 'paid', 'disputed'] &&
+        data.notes is string && data.notes.size() <= 600 &&
+        data.hasAttachment is bool &&
+        data.invoiceFileName is string && data.invoiceFileName.size() <= 180 &&
+        data.invoiceFileSizeBytes is number && data.invoiceFileSizeBytes >= 0 &&
+        data.invoiceMimeType is string && data.invoiceMimeType.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProjectBudget(data, companyId, budgetId) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'ownerId', 'projectId', 'projectName',
+          'materialBudget', 'subcontractorBudget', 'laborBudget', 'equipmentBudget',
+          'overheadBudget', 'contingencyPct', 'totalEstimatedBudget',
+          'sourceEstimateId', 'sourceEstimateCode', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'ownerId', 'projectId', 'projectName',
+          'materialBudget', 'subcontractorBudget', 'laborBudget', 'equipmentBudget',
+          'overheadBudget', 'contingencyPct', 'totalEstimatedBudget',
+          'sourceEstimateId', 'sourceEstimateCode', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == budgetId &&
+        isValidId(data.companyId) && data.companyId == companyId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.projectId) && data.projectId == budgetId &&
+        data.projectName is string && data.projectName.size() >= 2 && data.projectName.size() <= 160 &&
+        data.materialBudget is number && data.materialBudget >= 0 &&
+        data.subcontractorBudget is number && data.subcontractorBudget >= 0 &&
+        data.laborBudget is number && data.laborBudget >= 0 &&
+        data.equipmentBudget is number && data.equipmentBudget >= 0 &&
+        data.overheadBudget is number && data.overheadBudget >= 0 &&
+        data.contingencyPct is number && data.contingencyPct >= 0 && data.contingencyPct <= 50 &&
+        data.totalEstimatedBudget is number && data.totalEstimatedBudget >= 0 &&
+        data.sourceEstimateId is string && data.sourceEstimateId.size() <= 128 && data.sourceEstimateId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.sourceEstimateCode is string && data.sourceEstimateCode.size() <= 32 &&
+        data.notes is string && data.notes.size() <= 500 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -845,7 +923,8 @@ service cloud.firestore {
             isAdmin() || (
               !(existing().workflowStatus in ['submitted-portal', 'declined']) && (
                 incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'reminderEnabled', 'reminderLeadDays', 'updatedAt']) ||
-                incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['enquiryContactName', 'enquiryContactEmail', 'enquiryContactPhone', 'briefingSession', 'briefingSessionDate', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'qualified', 'matchScore', 'biddingMethodSuggestion', 'rationaleSummary', 'missingDocsSummary', 'draftCoverLetter', 'draftMethodology', 'draftPricingNotes', 'reminderEnabled', 'reminderLeadDays', 'enquiryContactName', 'enquiryContactEmail', 'enquiryContactPhone', 'briefingSession', 'briefingSessionDate', 'updatedAt'])
               )
             )
           );
@@ -941,6 +1020,77 @@ service cloud.firestore {
             ])
           );
         allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(milestoneId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /projectExpenses/{expenseId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(expenseId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(expenseId) &&
+          isValidProjectExpense(incoming(), companyId, expenseId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId)) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(expenseId) &&
+          isValidProjectExpense(incoming(), companyId, expenseId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'projectName', 'category', 'description', 'vendorName', 'subcontractorId',
+              'invoiceNumber', 'expenseDate', 'dueDate', 'quantity', 'unit', 'unitCost',
+              'amount', 'paymentStatus', 'notes', 'hasAttachment', 'invoiceFileName',
+              'invoiceFileSizeBytes', 'invoiceMimeType', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(expenseId) && (isCompanyOwner(companyId) || isAdmin());
+      }
+
+      match /projectBudgets/{budgetId} {
+        allow get: if isSignedIn() && isValidId(companyId) && isValidId(budgetId) && (isCompanyOwner(companyId) || isAdmin());
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(budgetId) &&
+          isValidProjectBudget(incoming(), companyId, budgetId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isCompanyOwner(companyId) || isCompanyOwnerAfter(companyId)) &&
+          (
+            exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId)) ||
+            existsAfter(/databases/$(database)/documents/companies/$(companyId)/projects/$(incoming().projectId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(companyId) && isValidId(budgetId) &&
+          isValidProjectBudget(incoming(), companyId, budgetId) &&
+          (isCompanyOwner(companyId) || isAdmin()) &&
+          incoming().id == existing().id &&
+          incoming().companyId == existing().companyId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'projectName', 'materialBudget', 'subcontractorBudget', 'laborBudget',
+              'equipmentBudget', 'overheadBudget', 'contingencyPct',
+              'totalEstimatedBudget', 'sourceEstimateId', 'sourceEstimateCode',
+              'notes', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser() && isValidId(companyId) && isValidId(budgetId) && (isCompanyOwner(companyId) || isAdmin());
       }
     }
   }

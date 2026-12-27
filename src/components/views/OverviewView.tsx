@@ -11,6 +11,8 @@ import {
   MANDATORY_COMPLIANCE_DOCS,
   matchMandatoryDoc,
   MILESTONE_PHASE_META,
+  ProjectBudget,
+  ProjectExpense,
   ProjectMilestone,
   Subcontractor,
   TenderOpportunity,
@@ -29,6 +31,8 @@ interface OverviewViewProps {
   tenderDocs?: TenderVaultDocument[];
   companyDirectors?: CompanyDirector[];
   projectMilestones?: ProjectMilestone[];
+  projectExpenses?: ProjectExpense[];
+  projectBudgets?: ProjectBudget[];
   loading: boolean;
   seeding: boolean;
   onSeedDemo: () => void;
@@ -55,6 +59,8 @@ export function OverviewView({
   tenderDocs = [],
   companyDirectors = [],
   projectMilestones = [],
+  projectExpenses = [],
+  projectBudgets = [],
   loading,
   seeding,
   onSeedDemo,
@@ -98,6 +104,14 @@ export function OverviewView({
     .filter((m) => m.status !== 'completed' && m.progressPct < 100)
     .sort((a, b) => (a.dueDate || '9999-12-31').localeCompare(b.dueDate || '9999-12-31'))
     .slice(0, 5);
+
+  const totalEstimatedBudget = projectBudgets.reduce((acc, b) => acc + b.totalEstimatedBudget, 0);
+  const totalActualExpenses = projectExpenses.reduce((acc, e) => acc + e.amount, 0);
+  const openInvoicesCount = projectExpenses.filter(
+    (e) => e.paymentStatus === 'pending' || e.paymentStatus === 'approved',
+  ).length;
+  const budgetUtilizationPct =
+    totalEstimatedBudget > 0 ? Math.round((totalActualExpenses / totalEstimatedBudget) * 100) : 0;
 
   const isEmpty =
     !loading &&
@@ -567,6 +581,70 @@ export function OverviewView({
                 </div>
               );
             })}
+          </div>
+        )}
+      </section>
+
+      {/* Budget vs Actual Spend Summary */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Budget vs Actual Spend
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Material purchases, subcontractor invoices, and project cost variance
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('expenses')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0"
+          >
+            <span>Expenses &amp; Budget</span>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+          <div className="space-y-1">
+            <span className="text-slate-500 dark:text-slate-400">Estimated Budget</span>
+            <p className="font-mono text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+              {totalEstimatedBudget > 0 ? formatCurrency(totalEstimatedBudget) : 'Not configured'}
+            </p>
+          </div>
+          <div className="space-y-1">
+            <span className="text-slate-500 dark:text-slate-400">Actual Logged Spend</span>
+            <p className="font-mono text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+              {formatCurrency(totalActualExpenses)}
+            </p>
+          </div>
+          <div className="space-y-1">
+            <span className="text-slate-500 dark:text-slate-400">Open Contractor Invoices</span>
+            <p className="font-mono text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+              {openInvoicesCount}
+            </p>
+          </div>
+        </div>
+
+        {totalEstimatedBudget > 0 && (
+          <div className="space-y-1.5">
+            <div className="h-2 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className={`h-full rounded-full ${
+                  budgetUtilizationPct > 100
+                    ? 'bg-red-500'
+                    : budgetUtilizationPct >= 85
+                      ? 'bg-amber-500'
+                      : 'bg-[var(--bnb-primary)] dark:bg-emerald-500'
+                }`}
+                style={{ width: `${Math.min(100, budgetUtilizationPct)}%` }}
+              />
+            </div>
+            <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {budgetUtilizationPct}% of total estimated budget used
+              {totalActualExpenses > totalEstimatedBudget ? ' · Over budget' : ''}
+            </p>
           </div>
         )}
       </section>

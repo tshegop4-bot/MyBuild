@@ -3,8 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Build and Bloom — Construction CRM &amp; Tender Operations</title>
-    <meta name="description" content="Build and Bloom construction CRM, bid pipeline, South African tender intelligence, statutory compliance vault, subcontractor dispatch, and field operations platform." />
+    <title>Build and Bloom — Construction CRM &amp; Tender Ops</title>
+    <meta
+      name="description"
+      content="Manage construction bids, SA public tenders, mandatory compliance docs, project milestones, subcontractor invoices, and budgets in Build and Bloom."
+    />
+    <meta name="application-name" content="Build and Bloom" />
+    <meta name="robots" content="index, follow" />
     <meta name="theme-color" content="#1F4524" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -14,17 +19,58 @@
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
-    <meta property="og:title" content="Build and Bloom — Construction CRM &amp; Tender Operations" />
-    <meta property="og:description" content="Build and Bloom construction CRM, bid pipeline, South African tender intelligence, statutory compliance vault, subcontractor dispatch, and field operations platform." />
+
+    <!-- OpenGraph Social Metadata -->
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Build and Bloom" />
+    <meta property="og:title" content="Build and Bloom — Construction CRM &amp; Tender Ops" />
+    <meta
+      property="og:description"
+      content="Manage construction bids, SA public tenders, mandatory compliance docs, project milestones, subcontractor invoices, and budgets in Build and Bloom."
+    />
+    <meta property="og:image" content="/pwa-512x512.png" />
+
+    <!-- Twitter / X Cards -->
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Build and Bloom — Construction CRM &amp; Tender Ops" />
+    <meta
+      name="twitter:description"
+      content="Manage construction bids, SA public tenders, mandatory compliance docs, project milestones, subcontractor invoices, and budgets in Build and Bloom."
+    />
+    <meta name="twitter:image" content="/pwa-512x512.png" />
+
+    <!-- Structured Data -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Build and Bloom",
+        "applicationCategory": "BusinessApplication",
+        "operatingSystem": "All",
+        "description": "Manage construction bids, SA public tenders, mandatory compliance docs, project milestones, subcontractor invoices, and budgets in Build and Bloom.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "ZAR"
+        }
+      }
+    </script>
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
   </head>
   <body>
+    <noscript>
+      <div style="font-family: system-ui, sans-serif; padding: 2rem; text-align: center;">
+        <h1>Build and Bloom</h1>
+        <p>JavaScript is required to run the Build and Bloom construction CRM workspace.</p>
+      </div>
+    </noscript>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

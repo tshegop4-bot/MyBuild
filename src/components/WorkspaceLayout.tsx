@@ -13,6 +13,7 @@ import {
   Menu,
   Moon,
   Radar,
+  Receipt,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -52,13 +53,14 @@ const NAV_ITEMS: { id: WorkspaceSection; label: string; icon: React.ComponentTyp
   { id: 'estimates', label: 'Estimates', icon: Calculator },
   { id: 'business-plan', label: 'Business Plan', icon: FileText },
   { id: 'subcontractors', label: 'Subcontractors', icon: HardHat },
+  { id: 'expenses', label: 'Expenses & Budget', icon: Receipt },
   { id: 'field-logs', label: 'Field Logs', icon: ClipboardList },
   { id: 'clients', label: 'Clients', icon: Users },
   { id: 'company-profile', label: 'Company Profile', icon: ShieldCheck },
   { id: 'settings', label: 'Workspace & Plan', icon: Settings },
 ];
 
-const SECTION_LABELS: Record<WorkspaceSection, string> = {
+export const SECTION_LABELS: Record<WorkspaceSection, string> = {
   overview: 'Executive Overview',
   'company-profile': 'Company Profile & Mandatory Compliance',
   pipeline: 'CRM Bid Pipeline',
@@ -68,6 +70,7 @@ const SECTION_LABELS: Record<WorkspaceSection, string> = {
   estimates: 'Cost Estimates & Bids',
   'business-plan': 'Business Plan Builder',
   subcontractors: 'Subcontractor Directory',
+  expenses: 'Subcontractor Invoices & Expenses',
   'field-logs': 'Daily Field Logs & RFIs',
   clients: 'Client Accounts',
   settings: 'Workspace & SaaS Plan',
@@ -91,6 +94,20 @@ export function WorkspaceLayout({
   children,
 }: WorkspaceLayoutProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  React.useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-white dark:bg-[#121713] border-r border-stone-200 dark:border-[#222C24]">
@@ -155,11 +172,12 @@ export function WorkspaceLayout({
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
               onClick={() => {
                 onSelectSection(item.id);
                 setMobileMenuOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              className={`w-full flex items-center gap-3 px-3 py-2.5 lg:py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bnb-btn-primary'
                   : 'text-stone-600 dark:text-stone-300 hover:bg-[#F4F3EE] dark:hover:bg-[#1A241C] hover:text-slate-900 dark:hover:text-white'
@@ -173,7 +191,7 @@ export function WorkspaceLayout({
       </nav>
 
       {/* Account Footer */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+      <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-slate-200 dark:bg-slate-800 flex items-center justify-center text-xs font-semibold text-slate-700 dark:text-slate-200 shrink-0">
             {(profile.displayName || 'U').slice(0, 2).toUpperCase()}
@@ -191,7 +209,7 @@ export function WorkspaceLayout({
         <button
           type="button"
           onClick={onSignOut}
-          className="w-full flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          className="w-full min-h-[44px] sm:min-h-0 flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>Sign out</span>
@@ -202,6 +220,14 @@ export function WorkspaceLayout({
 
   return (
     <div className="min-h-screen bnb-bg-surface text-slate-900 dark:text-stone-100 flex">
+      {/* Skip to main content for keyboard & screen-reader users */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2 focus:rounded-lg focus:bg-slate-900 focus:text-white focus:text-xs focus:font-semibold"
+      >
+        Skip to main content
+      </a>
+
       {/* Desktop Sidebar */}
       <aside className="hidden lg:block w-[252px] shrink-0 sticky top-0 h-screen print:hidden">
         {sidebarContent}
@@ -209,24 +235,30 @@ export function WorkspaceLayout({
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden flex">
+        <div
+          className="fixed inset-0 z-40 lg:hidden flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
           <div
             className="fixed inset-0 bg-slate-950/50"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative z-10 w-[260px] h-full">{sidebarContent}</aside>
+          <aside className="relative z-10 w-[272px] max-w-[85vw] h-full">{sidebarContent}</aside>
         </div>
       )}
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Workspace Header */}
-        <header className="sticky top-0 z-20 bg-white/95 dark:bg-[#0D110E]/95 backdrop-blur border-b border-stone-200 dark:border-[#222C24] print:hidden">
+        <header className="sticky top-0 z-20 pt-[env(safe-area-inset-top)] bg-white/95 dark:bg-[#0D110E]/95 backdrop-blur border-b border-stone-200 dark:border-[#222C24] print:hidden">
           <div className="px-3 sm:px-8 py-2.5 sm:py-3.5 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
+                aria-expanded={mobileMenuOpen}
                 className="lg:hidden inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                 aria-label="Open navigation menu"
               >
@@ -277,7 +309,11 @@ export function WorkspaceLayout({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto print:p-0 print:max-w-none">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex-1 p-4 pb-[max(2rem,env(safe-area-inset-bottom))] sm:p-8 max-w-[1440px] w-full mx-auto focus:outline-none print:p-0 print:max-w-none"
+        >
           {workspaceError && (
             <div
               role="alert"

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
 import {
@@ -13,6 +13,7 @@ import {
   applyCompanyThemeToDocument,
   loadCachedCompanyTheme,
 } from './lib/companyTheme';
+import { formatUserFacingError } from './lib/documentUtils';
 import {
   createCompanyWorkspace,
   deleteSubdoc,
@@ -26,6 +27,8 @@ import {
   saveFieldLog,
   saveLead,
   saveProject,
+  saveProjectBudget,
+  saveProjectExpense,
   saveProjectMilestone,
   saveSubcontractor,
   saveSubcontractorDoc,
@@ -36,6 +39,7 @@ import {
   seedStandardProjectMilestones,
   switchActiveCompany,
   syncProjectProgressFromMilestones,
+  syncProjectSpentToDate,
   updateCompanyBrandTheme,
   updateCompanyPlanTier,
   updateCompanySettings,
@@ -43,9 +47,11 @@ import {
   updateEstimateStatus,
   updateFieldLogStatus,
   updateLeadStage,
+  updateProjectExpensePaymentStatus,
   updateProjectMilestoneProgress,
   updateSubcontractorDocStatus,
   updateTenderVaultDoc,
+  updateTenderEnquiryAndBriefing,
   updateTenderWorkflowAndReminder,
   WorkspaceDataset,
 } from './services/firestoreService';
@@ -58,19 +64,73 @@ import {
   PENDING_SIGNUP_STORAGE_KEY,
 } from './components/ClientAuthModal';
 import { EmailVerificationGate } from './components/EmailVerificationGate';
-import { WorkspaceLayout } from './components/WorkspaceLayout';
-import { OverviewView } from './components/views/OverviewView';
-import { CompanyProfileView } from './components/views/CompanyProfileView';
-import { PipelineView } from './components/views/PipelineView';
-import { TenderAssistantView } from './components/views/TenderAssistantView';
-import { ProjectsView } from './components/views/ProjectsView';
-import { EstimatesView } from './components/views/EstimatesView';
-import { BusinessPlanBuilderView } from './components/views/BusinessPlanBuilderView';
-import { SubcontractorsView } from './components/views/SubcontractorsView';
-import { FieldLogsView } from './components/views/FieldLogsView';
-import { ClientsView } from './components/views/ClientsView';
-import { WorkspaceSettingsView } from './components/views/WorkspaceSettingsView';
-import { ProjectMilestonePanel } from './components/ProjectMilestonePanel';
+import { SECTION_LABELS, WorkspaceLayout } from './components/WorkspaceLayout';
+
+const OverviewView = lazy(() =>
+  import('./components/views/OverviewView').then((m) => ({ default: m.OverviewView })),
+);
+const CompanyProfileView = lazy(() =>
+  import('./components/views/CompanyProfileView').then((m) => ({ default: m.CompanyProfileView })),
+);
+const PipelineView = lazy(() =>
+  import('./components/views/PipelineView').then((m) => ({ default: m.PipelineView })),
+);
+const TenderAssistantView = lazy(() =>
+  import('./components/views/TenderAssistantView').then((m) => ({ default: m.TenderAssistantView })),
+);
+const ProjectsView = lazy(() =>
+  import('./components/views/ProjectsView').then((m) => ({ default: m.ProjectsView })),
+);
+const EstimatesView = lazy(() =>
+  import('./components/views/EstimatesView').then((m) => ({ default: m.EstimatesView })),
+);
+const BusinessPlanBuilderView = lazy(() =>
+  import('./components/views/BusinessPlanBuilderView').then((m) => ({
+    default: m.BusinessPlanBuilderView,
+  })),
+);
+const SubcontractorsView = lazy(() =>
+  import('./components/views/SubcontractorsView').then((m) => ({ default: m.SubcontractorsView })),
+);
+const FieldLogsView = lazy(() =>
+  import('./components/views/FieldLogsView').then((m) => ({ default: m.FieldLogsView })),
+);
+const ClientsView = lazy(() =>
+  import('./components/views/ClientsView').then((m) => ({ default: m.ClientsView })),
+);
+const WorkspaceSettingsView = lazy(() =>
+  import('./components/views/WorkspaceSettingsView').then((m) => ({
+    default: m.WorkspaceSettingsView,
+  })),
+);
+const ProjectMilestonePanel = lazy(() =>
+  import('./components/ProjectMilestonePanel').then((m) => ({ default: m.ProjectMilestonePanel })),
+);
+const ExpensesBudgetView = lazy(() =>
+  import('./components/views/ExpensesBudgetView').then((m) => ({ default: m.ExpensesBudgetView })),
+);
+
+const VALID_SECTIONS = Object.keys(SECTION_LABELS) as WorkspaceSection[];
+
+function getSectionFromHash(): WorkspaceSection {
+  if (typeof window === 'undefined') return 'overview';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim();
+  return (VALID_SECTIONS as string[]).includes(raw) ? (raw as WorkspaceSection) : 'overview';
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div className="space-y-4 animate-pulse" aria-busy="true" aria-label="Loading section">
+      <div className="h-24 rounded-xl bg-stone-200/70 dark:bg-slate-800/70" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="h-32 rounded-xl bg-stone-200/70 dark:bg-slate-800/70" />
+        <div className="h-32 rounded-xl bg-stone-200/70 dark:bg-slate-800/70" />
+        <div className="h-32 rounded-xl bg-stone-200/70 dark:bg-slate-800/70" />
+      </div>
+      <div className="h-64 rounded-xl bg-stone-200/60 dark:bg-slate-800/60" />
+    </div>
+  );
+}
 
 const EMPTY_DATASET: WorkspaceDataset = {
   clients: [],
@@ -87,6 +147,8 @@ const EMPTY_DATASET: WorkspaceDataset = {
   companyDirectors: [],
   businessPlans: [],
   projectMilestones: [],
+  projectExpenses: [],
+  projectBudgets: [],
 };
 
 function MainApplication() {
@@ -106,9 +168,29 @@ function MainApplication() {
   const [seeding, setSeeding] = useState(false);
   const activeRequestRef = useRef(0);
 
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>('overview');
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>(getSectionFromHash);
   const [createTriggerSection, setCreateTriggerSection] = useState<WorkspaceSection | null>(null);
   const [milestoneProjectFilter, setMilestoneProjectFilter] = useState<string>('all');
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setActiveSection(getSectionFromHash());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    if (!user || !profile || !activeCompany) {
+      document.title = 'Build and Bloom — Construction CRM & Tender Ops';
+      return;
+    }
+    const targetHash = `#/${activeSection}`;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+    document.title = `${SECTION_LABELS[activeSection]} — Build and Bloom`;
+  }, [activeSection, user, profile, activeCompany]);
   const [projectPrefill, setProjectPrefill] = useState<{
     name: string;
     clientName: string;
@@ -164,9 +246,10 @@ function MainApplication() {
     } catch (err) {
       if (activeRequestRef.current === reqId) {
         setWorkspaceError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to sync workspace data. Check your connection and retry.',
+          formatUserFacingError(
+            err,
+            'Unable to sync workspace data. Check your connection and retry.',
+          ),
         );
       }
     } finally {
@@ -219,7 +302,7 @@ function MainApplication() {
       }
     } catch (err) {
       if (activeRequestRef.current === reqId) {
-        setAuthError(err instanceof Error ? err.message : 'Unable to load workspace data.');
+        setAuthError(formatUserFacingError(err, 'Unable to load workspace data.'));
       }
     } finally {
       if (activeRequestRef.current === reqId) {
@@ -285,7 +368,7 @@ function MainApplication() {
     try {
       await signOut(auth);
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'Unable to sign out.');
+      setWorkspaceError(formatUserFacingError(err, 'Unable to sign out.'));
     }
   };
 
@@ -298,9 +381,7 @@ function MainApplication() {
       await switchActiveCompany(companyId);
       await refreshDataset(companyId);
     } catch (err) {
-      setWorkspaceError(
-        err instanceof Error ? err.message : 'Failed to switch company workspace.',
-      );
+      setWorkspaceError(formatUserFacingError(err, 'Failed to switch company workspace.'));
     }
   };
 
@@ -316,7 +397,7 @@ function MainApplication() {
       );
       await refreshDataset(activeCompany.id);
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'Failed to load sample project data.');
+      setWorkspaceError(formatUserFacingError(err, 'Failed to load sample project data.'));
     } finally {
       setSeeding(false);
     }
@@ -414,6 +495,10 @@ function MainApplication() {
       label: '+ New Estimate',
       onClick: () => setCreateTriggerSection('estimates'),
     },
+    expenses: {
+      label: '+ Log Expense',
+      onClick: () => setCreateTriggerSection('expenses'),
+    },
     'business-plan': {
       label: '+ New Plan',
       onClick: () => setCreateTriggerSection('business-plan'),
@@ -456,6 +541,7 @@ function MainApplication() {
       onToggleDark={() => setDarkMode((d) => !d)}
       primaryAction={primaryActionMap[activeSection]}
     >
+      <Suspense fallback={<ViewLoadingFallback />}>
       {activeSection === 'overview' && (
         <OverviewView
           company={activeCompany}
@@ -467,6 +553,8 @@ function MainApplication() {
           tenderDocs={dataset.tenderDocs}
           companyDirectors={dataset.companyDirectors}
           projectMilestones={dataset.projectMilestones}
+          projectExpenses={dataset.projectExpenses}
+          projectBudgets={dataset.projectBudgets}
           loading={loadingWorkspace}
           seeding={seeding}
           onSeedDemo={handleSeedDemo}
@@ -490,6 +578,7 @@ function MainApplication() {
           tenderProfiles={dataset.tenderProfiles}
           tenderDocs={dataset.tenderDocs}
           companyDirectors={dataset.companyDirectors}
+          businessPlans={dataset.businessPlans}
           onUpdateCompany={async (input) => {
             await updateCompanySettings(companyId, input);
             const updated = { ...activeCompany, ...input };
@@ -523,6 +612,12 @@ function MainApplication() {
             await deleteSubdoc(companyId, 'companyDirectors', directorId);
             await refreshDataset(companyId);
           }}
+          onSaveBusinessPlan={async (data, existingId) => {
+            const id = await saveBusinessPlan(companyId, data, existingId);
+            await refreshDataset(companyId);
+            return id;
+          }}
+          onOpenBusinessPlanBuilder={() => setActiveSection('business-plan')}
           externalCreateOpen={createTriggerSection === 'company-profile'}
           onCloseExternalCreate={() => setCreateTriggerSection(null)}
         />
@@ -588,6 +683,10 @@ function MainApplication() {
               reminderEnabled,
               reminderLeadDays,
             );
+            await refreshDataset(companyId);
+          }}
+          onUpdateEnquiryAndBriefing={async (tenderId, details) => {
+            await updateTenderEnquiryAndBriefing(companyId, tenderId, details);
             await refreshDataset(companyId);
           }}
           onDeleteOpportunity={async (tenderId) => {
@@ -701,6 +800,40 @@ function MainApplication() {
         />
       )}
 
+      {activeSection === 'expenses' && (
+        <ExpensesBudgetView
+          projects={dataset.projects}
+          subcontractors={dataset.subcontractors}
+          estimates={dataset.estimates}
+          expenses={dataset.projectExpenses}
+          budgets={dataset.projectBudgets}
+          onSaveExpense={async (data, existingId) => {
+            const id = await saveProjectExpense(companyId, data, existingId);
+            await refreshDataset(companyId);
+            return id;
+          }}
+          onUpdateExpensePaymentStatus={async (expenseId, status) => {
+            await updateProjectExpensePaymentStatus(companyId, expenseId, status);
+            await refreshDataset(companyId);
+          }}
+          onDeleteExpense={async (expenseId) => {
+            await deleteSubdoc(companyId, 'projectExpenses', expenseId);
+            await refreshDataset(companyId);
+          }}
+          onSaveBudget={async (data) => {
+            const id = await saveProjectBudget(companyId, data);
+            await refreshDataset(companyId);
+            return id;
+          }}
+          onSyncProjectSpent={async (projectId, actualSpendTotal) => {
+            await syncProjectSpentToDate(companyId, projectId, actualSpendTotal);
+            await refreshDataset(companyId);
+          }}
+          externalCreateOpen={createTriggerSection === 'expenses'}
+          onCloseExternalCreate={() => setCreateTriggerSection(null)}
+        />
+      )}
+
       {activeSection === 'business-plan' && (
         <BusinessPlanBuilderView
           company={activeCompany}
@@ -764,6 +897,7 @@ function MainApplication() {
           }}
           externalCreateOpen={createTriggerSection === 'subcontractors'}
           onCloseExternalCreate={() => setCreateTriggerSection(null)}
+          onOpenExpenses={() => setActiveSection('expenses')}
         />
       )}
 
@@ -839,6 +973,7 @@ function MainApplication() {
           onOpenCompanyProfile={() => setActiveSection('company-profile')}
         />
       )}
+      </Suspense>
     </WorkspaceLayout>
   );
 }

@@ -6,6 +6,8 @@ import {
   GoogleAuthProvider,
   linkWithPhoneNumber,
   linkWithPopup,
+  onAuthStateChanged,
+  reauthenticateWithPopup,
   RecaptchaVerifier,
   sendEmailVerification,
   sendPasswordResetEmail,
@@ -46,9 +48,85 @@ function initFirestore(): Firestore {
 export const db = initFirestore();
 export const googleProvider = new GoogleAuthProvider();
 
+// Google Workspace scopes for creating editable Google Docs and exporting TXT / Word / PDF
+export const GOOGLE_WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/documents',
+  'https://www.googleapis.com/auth/drive.file',
+] as const;
+
+const workspaceGoogleProvider = new GoogleAuthProvider();
+for (const scope of GOOGLE_WORKSPACE_SCOPES) {
+  workspaceGoogleProvider.addScope(scope);
+}
+workspaceGoogleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Strictly in-memory cache for the Google Workspace OAuth access token (never localStorage/sessionStorage).
+let cachedWorkspaceAccessToken: string | null = null;
+let isConnectingWorkspace = false;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user && !isConnectingWorkspace) {
+    cachedWorkspaceAccessToken = null;
+  }
+});
+
+export function getWorkspaceAccessToken(): string | null {
+  return cachedWorkspaceAccessToken;
+}
+
+export function clearWorkspaceAccessToken(): void {
+  cachedWorkspaceAccessToken = null;
+}
+
+export async function connectGoogleWorkspace(): Promise<{ user: User; accessToken: string }> {
+  isConnectingWorkspace = true;
+  try {
+    const currentUser = auth.currentUser;
+    let result;
+    if (currentUser) {
+      const hasGoogle = currentUser.providerData.some((p) => p.providerId === 'google.com');
+      if (hasGoogle) {
+        result = await reauthenticateWithPopup(currentUser, workspaceGoogleProvider);
+      } else {
+        try {
+          result = await linkWithPopup(currentUser, workspaceGoogleProvider);
+        } catch (linkErr) {
+          const code =
+            typeof linkErr === 'object' && linkErr !== null && 'code' in linkErr
+              ? String((linkErr as { code: unknown }).code)
+              : '';
+          if (code === 'auth/provider-already-linked') {
+            result = await reauthenticateWithPopup(currentUser, workspaceGoogleProvider);
+          } else if (code === 'auth/credential-already-in-use') {
+            throw new Error(
+              'This Google account is already linked to another login. Sign out and sign in with Google to connect Google Docs.',
+            );
+          } else {
+            throw linkErr;
+          }
+        }
+      }
+    } else {
+      result = await signInWithPopup(auth, workspaceGoogleProvider);
+    }
+
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Could not obtain Google Docs permission. Please try connecting again.');
+    }
+    cachedWorkspaceAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: credential.accessToken };
+  } finally {
+    isConnectingWorkspace = false;
+  }
+}
+
 export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
 export const linkGoogleAccount = (user: User) => linkWithPopup(user, googleProvider);
-export const logOut = () => signOut(auth);
+export const logOut = () => {
+  cachedWorkspaceAccessToken = null;
+  return signOut(auth);
+};
 
 export async function signUpWithEmail(params: {
   email: string;
@@ -249,11 +327,19 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   if (!user) {
     throw new Error('Authentication required before performing this operation.');
   }
-  const token = await user.getIdToken();
-  const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${token}`);
-  if (typeof init.body === 'string' && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
+  const sendWithToken = async (forceRefresh: boolean): Promise<Response> => {
+    const token = await user.getIdToken(forceRefresh);
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${token}`);
+    if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(input, { ...init, headers });
+  };
+
+  const resp = await sendWithToken(false);
+  if (resp.status === 401 && !init.signal?.aborted) {
+    return sendWithToken(true);
   }
-  return fetch(input, { ...init, headers });
+  return resp;
 }

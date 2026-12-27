@@ -9,6 +9,7 @@ import {
   FileCheck2,
   FileUp,
   Plus,
+  Receipt,
   Search,
   Star,
   Trash2,
@@ -66,6 +67,7 @@ interface SubcontractorsViewProps {
   onDeleteDispatch: (dispatchId: string) => Promise<void>;
   externalCreateOpen?: boolean;
   onCloseExternalCreate?: () => void;
+  onOpenExpenses?: () => void;
 }
 
 const TRADES: SubTrade[] = [
@@ -133,6 +135,7 @@ export function SubcontractorsView({
   onDeleteDispatch,
   externalCreateOpen,
   onCloseExternalCreate,
+  onOpenExpenses,
 }: SubcontractorsViewProps) {
   const [activeTab, setActiveTab] = useState<'directory' | 'compliance' | 'dispatch'>('directory');
 
@@ -591,6 +594,16 @@ export function SubcontractorsView({
           </span>
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">{activeCrewCount} Dispatched Workers</span>
+          {onOpenExpenses && (
+            <button
+              type="button"
+              onClick={onOpenExpenses}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-stone-200 dark:border-[#222C24] text-xs font-medium bnb-text-primary hover:bg-[#F4F3EE] dark:hover:bg-[#1A241C] whitespace-nowrap"
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              <span>Invoices &amp; Budget</span>
+            </button>
+          )}
         </div>
       </div>
 

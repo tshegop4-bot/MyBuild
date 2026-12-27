@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -7,11 +7,16 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
   FileCheck2,
+  FileCode2,
+  FileDown,
   FileText,
   FileUp,
+  PencilLine,
   Printer,
   Radar,
+  RefreshCw,
   Search,
   Send,
   ShieldCheck,
@@ -20,10 +25,16 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import {
+  clearWorkspaceAccessToken,
+  connectGoogleWorkspace,
+  getWorkspaceAccessToken,
+} from '../../firebase';
+import {
   Company,
   CompanyDirector,
   DiscoveredOcdsTender,
   formatCurrency,
+  ProcurementNoticeType,
   TenderComplianceProfile,
   TenderCsdStatus,
   TenderDocStatus,
@@ -37,19 +48,64 @@ import {
   VALIDATION_LIMITS,
 } from '../../types/crm';
 import {
+  COMPLIANCE_FILE_ACCEPT,
+  formatUserFacingError,
+  isSupportedComplianceMime,
+  MAX_OCR_FILE_BYTES,
+  resolveComplianceMimeType,
+} from '../../lib/documentUtils';
+import {
+  buildDraftDocumentHtml,
+  buildDraftPlainText,
+  buildDraftTitleForGoogleDocs,
+  DraftLetterheadInput,
+  printDraftWithLetterhead,
+  sanitizeDraftFilename,
+  triggerBlobDownload,
+} from '../../lib/tenderDraftExporter';
+import {
   deleteComplianceFileBlob,
   getComplianceFileBlob,
   storeComplianceFileBlob,
 } from '../../services/fileVault';
+import {
+  createGoogleDocFromDraft,
+  exportGoogleDoc,
+  GoogleDocExportFormat,
+  GoogleWorkspaceAuthError,
+  LinkedGoogleDoc,
+  updateGoogleDocFromDraft,
+} from '../../services/googleDocsService';
 import {
   discoverOcdsTenders,
   evaluateTenderMatch,
   generateTenderBidDraft,
   verifyComplianceDocumentOcr,
 } from '../../services/tenderApi';
+import { DraftLetterheadPreview } from '../tender/DraftLetterheadPreview';
 import { Modal } from '../ui/Modal';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusText } from '../ui/StatusText';
+
+function inferNoticeType(item: {
+  noticeType?: ProcurementNoticeType;
+  ocid?: string;
+  referenceCode?: string;
+  title?: string;
+  procurementMethodDetails?: string;
+}): ProcurementNoticeType {
+  if (item.noticeType === 'rfq' || item.noticeType === 'tender') {
+    return item.noticeType;
+  }
+  if ((item.ocid || '').toLowerCase().startsWith('rfq_')) {
+    return 'rfq';
+  }
+  const text = `${item.procurementMethodDetails || ''} ${item.referenceCode || ''} ${item.title || ''}`;
+  if (/\brfq\b|\brequest\s+for\s+quot(?:e|ation)s?\b|\brq[-_\s/]*\d{2,}|req\d{4,}|\bquotations?\b/i.test(text)) {
+    return 'rfq';
+  }
+  return 'tender';
+}
 
 interface TenderAssistantViewProps {
   company: Company;
@@ -79,6 +135,16 @@ interface TenderAssistantViewProps {
     workflowStatus: TenderWorkflowStatus,
     reminderEnabled: boolean,
     reminderLeadDays: number,
+  ) => Promise<void>;
+  onUpdateEnquiryAndBriefing: (
+    tenderId: string,
+    details: {
+      enquiryContactName: string;
+      enquiryContactEmail: string;
+      enquiryContactPhone: string;
+      briefingSession: boolean;
+      briefingSessionDate: string;
+    },
   ) => Promise<void>;
   onDeleteOpportunity: (tenderId: string) => Promise<void>;
   externalCreateOpen?: boolean;
@@ -161,6 +227,7 @@ export function TenderAssistantView({
   onDeleteVaultDoc,
   onSaveOpportunity,
   onUpdateWorkflowAndReminder,
+  onUpdateEnquiryAndBriefing,
   onDeleteOpportunity,
   externalCreateOpen,
   onCloseExternalCreate,
@@ -205,12 +272,15 @@ export function TenderAssistantView({
 
   // Discovery filters & live OCDS feed state
   const [keyword, setKeyword] = useState('');
+  const [tenderNumberQuery, setTenderNumberQuery] = useState('');
   const [provinceFilter, setProvinceFilter] = useState('all');
-  const [categoryFilter, setCategoryFilter] = useState('construction');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [noticeTypeFilter, setNoticeTypeFilter] = useState<'all' | ProcurementNoticeType>('all');
   const [dateFrom, setDateFrom] = useState(() => isoOffset(-45));
   const [dateTo, setDateTo] = useState(() => isoOffset(0));
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [feedWarning, setFeedWarning] = useState<string | null>(null);
   const [discoveredTenders, setDiscoveredTenders] = useState<DiscoveredOcdsTender[]>([]);
   const [feedMeta, setFeedMeta] = useState<{ totalRaw: number; source: string; fetchedAt: string } | null>(null);
 
@@ -222,11 +292,12 @@ export function TenderAssistantView({
     savedOpportunityId: string;
   } | null>(null);
 
-  // Custom RFP Modal
+  // Custom Tender / RFQ Modal
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [customSaving, setCustomSaving] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
   const [customForm, setCustomForm] = useState({
+    noticeType: 'tender' as ProcurementNoticeType,
     referenceCode: '',
     title: '',
     procuringEntity: '',
@@ -237,7 +308,24 @@ export function TenderAssistantView({
     currency: 'ZAR',
     description: '',
     portalUrl: 'https://www.etenders.gov.za/',
+    enquiryContactName: '',
+    enquiryContactEmail: '',
+    enquiryContactPhone: '',
+    briefingSession: false,
+    briefingSessionDate: '',
   });
+
+  // Edit Enquiry & Briefing Modal (for tracked bids)
+  const [editDetailsOpp, setEditDetailsOpp] = useState<TenderOpportunity | null>(null);
+  const [editDetailsForm, setEditDetailsForm] = useState({
+    enquiryContactName: '',
+    enquiryContactEmail: '',
+    enquiryContactPhone: '',
+    briefingSession: false,
+    briefingSessionDate: '',
+  });
+  const [editDetailsSaving, setEditDetailsSaving] = useState(false);
+  const [editDetailsError, setEditDetailsError] = useState<string | null>(null);
 
   // Draft Studio Modal
   const [draftGeneratingId, setDraftGeneratingId] = useState<string | null>(null);
@@ -254,6 +342,13 @@ export function TenderAssistantView({
   });
   const [draftSaving, setDraftSaving] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
+  const [draftTab, setDraftTab] = useState<'edit' | 'preview'>('edit');
+  const [googleConnected, setGoogleConnected] = useState<boolean>(() => Boolean(getWorkspaceAccessToken()));
+  const [googleBusyAction, setGoogleBusyAction] = useState<string | null>(null);
+  const [googleDocLink, setGoogleDocLink] = useState<LinkedGoogleDoc | null>(null);
+  const [googleError, setGoogleError] = useState<string | null>(null);
+  const [googleSuccess, setGoogleSuccess] = useState<string | null>(null);
+  const [confirmUpdateGdocOpen, setConfirmUpdateGdocOpen] = useState(false);
 
   // Portal submit / delete confirmation dialogs
   const [submitConfirmTarget, setSubmitConfirmTarget] = useState<TenderOpportunity | null>(null);
@@ -265,9 +360,11 @@ export function TenderAssistantView({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [ocrScanning, setOcrScanning] = useState(false);
+  const [ocrNotice, setOcrNotice] = useState<string | null>(null);
   const [docSaving, setDocSaving] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
   const [deleteDocTarget, setDeleteDocTarget] = useState<TenderVaultDocument | null>(null);
+  const ocrAbortRef = useRef<AbortController | null>(null);
   const [docForm, setDocForm] = useState({
     docType: 'CSD Summary Report' as TenderDocType,
     registrationOrPin: '',
@@ -277,7 +374,31 @@ export function TenderAssistantView({
     ocrNotes: '',
   });
 
+  const cancelOcrScan = () => {
+    if (ocrAbortRef.current) {
+      ocrAbortRef.current.abort();
+      ocrAbortRef.current = null;
+    }
+    setOcrScanning(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      ocrAbortRef.current?.abort();
+    };
+  }, []);
+
+  const closeDocModal = () => {
+    cancelOcrScan();
+    setDocModalOpen(false);
+    setSelectedFile(null);
+    setDocError(null);
+    setOcrNotice(null);
+  };
+
   const [workflowFilter, setWorkflowFilter] = useState<string>('all');
+  const [pipelineSearch, setPipelineSearch] = useState('');
+  const [pipelineBriefingFilter, setPipelineBriefingFilter] = useState<'all' | 'yes' | 'no'>('all');
   const [globalError, setGlobalError] = useState<string | null>(null);
 
   const isCustomModalOpen = customModalOpen || Boolean(externalCreateOpen);
@@ -286,6 +407,7 @@ export function TenderAssistantView({
     if (externalCreateOpen) {
       setCustomError(null);
       setCustomForm({
+        noticeType: 'tender',
         referenceCode: '',
         title: '',
         procuringEntity: '',
@@ -296,6 +418,11 @@ export function TenderAssistantView({
         currency: 'ZAR',
         description: '',
         portalUrl: 'https://www.etenders.gov.za/',
+        enquiryContactName: '',
+        enquiryContactEmail: '',
+        enquiryContactPhone: '',
+        briefingSession: false,
+        briefingSessionDate: '',
       });
     }
   }, [externalCreateOpen]);
@@ -319,28 +446,67 @@ export function TenderAssistantView({
   }, [tenderDocs]);
 
   const filteredOpportunities = useMemo(() => {
-    return tenderOpportunities.filter(
-      (o) => workflowFilter === 'all' || o.workflowStatus === workflowFilter,
-    );
-  }, [tenderOpportunities, workflowFilter]);
+    const q = pipelineSearch.trim().toLowerCase();
+    const qNorm = q.replace(/[^a-z0-9]/g, '');
+    return tenderOpportunities.filter((o) => {
+      if (workflowFilter !== 'all' && o.workflowStatus !== workflowFilter) return false;
+      if (pipelineBriefingFilter === 'yes' && !o.briefingSession) return false;
+      if (pipelineBriefingFilter === 'no' && o.briefingSession) return false;
+      if (q) {
+        const hay = `${o.referenceCode} ${o.ocid} ${o.title} ${o.procuringEntity} ${o.province} ${o.enquiryContactName || ''} ${o.enquiryContactEmail || ''} ${o.enquiryContactPhone || ''}`.toLowerCase();
+        const refNorm = `${o.referenceCode} ${o.ocid}`.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (!hay.includes(q) && !(qNorm.length >= 2 && refNorm.includes(qNorm))) return false;
+      }
+      return true;
+    });
+  }, [tenderOpportunities, workflowFilter, pipelineSearch, pipelineBriefingFilter]);
 
-  const handleFetchLiveTenders = async () => {
+  const noticeCounts = useMemo(() => {
+    let tenders = 0;
+    let rfqs = 0;
+    for (const item of discoveredTenders) {
+      if (inferNoticeType(item) === 'rfq') {
+        rfqs += 1;
+      } else {
+        tenders += 1;
+      }
+    }
+    return { all: discoveredTenders.length, tenders, rfqs };
+  }, [discoveredTenders]);
+
+  const visibleDiscoveredTenders = useMemo(() => {
+    if (noticeTypeFilter === 'all') return discoveredTenders;
+    return discoveredTenders.filter((item) => inferNoticeType(item) === noticeTypeFilter);
+  }, [discoveredTenders, noticeTypeFilter]);
+
+  const handleFetchLiveTenders = async (overrides?: {
+    province?: string;
+    category?: string;
+    keyword?: string;
+    tenderNumber?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  }) => {
     setDiscovering(true);
     setDiscoverError(null);
+    setFeedWarning(null);
     try {
       const res = await discoverOcdsTenders({
-        province: provinceFilter,
-        category: categoryFilter,
-        keyword,
-        dateFrom,
-        dateTo,
+        province: overrides?.province ?? provinceFilter,
+        category: overrides?.category ?? categoryFilter,
+        noticeType: 'all',
+        keyword: overrides?.keyword ?? keyword,
+        tenderNumber: overrides?.tenderNumber ?? tenderNumberQuery,
+        dateFrom: overrides?.dateFrom ?? dateFrom,
+        dateTo: overrides?.dateTo ?? dateTo,
         pageNumber: 1,
         pageSize: 40,
       });
       setDiscoveredTenders(res.tenders);
       setFeedMeta({ totalRaw: res.totalRaw, source: res.source, fetchedAt: res.fetchedAt });
+      setFeedWarning(res.warning || null);
     } catch (err) {
-      setDiscoverError(err instanceof Error ? err.message : 'Failed to load live OCDS tenders.');
+      setDiscoverError(err instanceof Error ? err.message : 'Failed to load live OCDS tenders and RFQs.');
     } finally {
       setDiscovering(false);
     }
@@ -389,6 +555,8 @@ export function TenderAssistantView({
           procuringEntity: tender.procuringEntity,
           province: tender.province,
           category: tender.category,
+          noticeType: inferNoticeType(tender),
+          procurementMethodDetails: tender.procurementMethodDetails,
           closingDate: tender.closingDate,
           estimatedValue: tender.estimatedValue,
           currency: tender.currency,
@@ -437,6 +605,11 @@ export function TenderAssistantView({
           draftPricingNotes: existingOpp?.draftPricingNotes || '',
           reminderEnabled: existingOpp ? existingOpp.reminderEnabled : true,
           reminderLeadDays: existingOpp ? existingOpp.reminderLeadDays : 7,
+          enquiryContactName: existingOpp?.enquiryContactName || tender.enquiryContactName || '',
+          enquiryContactEmail: existingOpp?.enquiryContactEmail || tender.enquiryContactEmail || '',
+          enquiryContactPhone: existingOpp?.enquiryContactPhone || tender.enquiryContactPhone || '',
+          briefingSession: existingOpp?.briefingSession ?? Boolean(tender.briefingSession),
+          briefingSessionDate: existingOpp?.briefingSessionDate || tender.briefingSessionDate || '',
         },
         existingOpp?.id,
       );
@@ -453,17 +626,62 @@ export function TenderAssistantView({
     }
   };
 
+  const openEditDetailsModal = (opp: TenderOpportunity) => {
+    setEditDetailsError(null);
+    setEditDetailsOpp(opp);
+    setEditDetailsForm({
+      enquiryContactName: opp.enquiryContactName || '',
+      enquiryContactEmail: opp.enquiryContactEmail || '',
+      enquiryContactPhone: opp.enquiryContactPhone || '',
+      briefingSession: Boolean(opp.briefingSession),
+      briefingSessionDate: opp.briefingSessionDate || '',
+    });
+  };
+
+  const handleSaveEditDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDetailsOpp) return;
+    if (editDetailsForm.briefingSession && !editDetailsForm.briefingSessionDate) {
+      setEditDetailsError('Select a briefing session date when briefing session is set to Yes.');
+      return;
+    }
+    setEditDetailsSaving(true);
+    setEditDetailsError(null);
+    try {
+      await onUpdateEnquiryAndBriefing(editDetailsOpp.id, {
+        enquiryContactName: editDetailsForm.enquiryContactName.trim(),
+        enquiryContactEmail: editDetailsForm.enquiryContactEmail.trim(),
+        enquiryContactPhone: editDetailsForm.enquiryContactPhone.trim(),
+        briefingSession: editDetailsForm.briefingSession,
+        briefingSessionDate: editDetailsForm.briefingSession ? editDetailsForm.briefingSessionDate : '',
+      });
+      setEditDetailsOpp(null);
+    } catch (err) {
+      setEditDetailsError(
+        err instanceof Error ? err.message : 'Unable to save enquiry and briefing details.',
+      );
+    } finally {
+      setEditDetailsSaving(false);
+    }
+  };
+
   const handleAnalyzeCustomTender = async (e: React.FormEvent) => {
     e.preventDefault();
+    const isRfq = customForm.noticeType === 'rfq';
     if (customForm.title.trim().length < 2 || customForm.procuringEntity.trim().length < 2) {
-      setCustomError('Enter both a tender title and procuring entity name.');
+      setCustomError(`Enter both ${isRfq ? 'an RFQ' : 'a tender'} title and procuring entity name.`);
+      return;
+    }
+    if (customForm.briefingSession && !customForm.briefingSessionDate) {
+      setCustomError('Enter the briefing session date or set Briefing Session to No.');
       return;
     }
     setCustomSaving(true);
     setCustomError(null);
     try {
-      const refCode = customForm.referenceCode.trim() || `RFP-${Date.now().toString().slice(-5)}`;
-      const ocid = `custom_${refCode.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now()}`;
+      const refCode =
+        customForm.referenceCode.trim() || `${isRfq ? 'RFQ' : 'RFP'}-${Date.now().toString().slice(-5)}`;
+      const ocid = `${isRfq ? 'rfq_custom_' : 'custom_'}${refCode.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now()}`;
       const syntheticTender: DiscoveredOcdsTender = {
         ocid,
         tenderId: refCode,
@@ -472,12 +690,19 @@ export function TenderAssistantView({
         description: customForm.description.trim() || customForm.title.trim(),
         procuringEntity: customForm.procuringEntity.trim(),
         category: customForm.category,
+        noticeType: customForm.noticeType,
+        procurementMethodDetails: isRfq ? 'Request for Quotation' : 'Request for Bid / RFP',
         province: customForm.province,
         closingDate: customForm.closingDate,
         publishedDate: isoOffset(0),
         estimatedValue: Number(customForm.estimatedValue) || 0,
         currency: customForm.currency,
-        submissionMethod: 'Official Portal Submission',
+        submissionMethod: isRfq ? 'Official Quotation / Portal Submission' : 'Official Portal Submission',
+        enquiryContactName: customForm.enquiryContactName.trim(),
+        enquiryContactEmail: customForm.enquiryContactEmail.trim(),
+        enquiryContactPhone: customForm.enquiryContactPhone.trim(),
+        briefingSession: customForm.briefingSession,
+        briefingSessionDate: customForm.briefingSession ? customForm.briefingSessionDate : '',
         portalUrl: customForm.portalUrl.trim() || 'https://www.etenders.gov.za/',
         documents: [],
       };
@@ -521,11 +746,17 @@ export function TenderAssistantView({
         draftPricingNotes: '',
         reminderEnabled: true,
         reminderLeadDays: 7,
+        enquiryContactName: syntheticTender.enquiryContactName,
+        enquiryContactEmail: syntheticTender.enquiryContactEmail,
+        enquiryContactPhone: syntheticTender.enquiryContactPhone,
+        briefingSession: syntheticTender.briefingSession,
+        briefingSessionDate: syntheticTender.briefingSessionDate,
       });
 
       setCustomModalOpen(false);
       onCloseExternalCreate?.();
       setCustomForm({
+        noticeType: 'tender',
         referenceCode: '',
         title: '',
         procuringEntity: '',
@@ -536,6 +767,11 @@ export function TenderAssistantView({
         currency: 'ZAR',
         description: '',
         portalUrl: 'https://www.etenders.gov.za/',
+        enquiryContactName: '',
+        enquiryContactEmail: '',
+        enquiryContactPhone: '',
+        briefingSession: false,
+        briefingSessionDate: '',
       });
       setEvalModalData({
         tender: syntheticTender,
@@ -544,23 +780,129 @@ export function TenderAssistantView({
       });
       setActiveTab('pipeline');
     } catch (err) {
-      setCustomError(err instanceof Error ? err.message : 'Unable to evaluate custom tender.');
+      setCustomError(err instanceof Error ? err.message : 'Unable to evaluate custom tender or RFQ.');
     } finally {
       setCustomSaving(false);
     }
   };
 
+  const gdocStorageKey = (oppId: string) => `bnb_gdoc_${company.id}_${oppId}`;
+  const draftExtrasStorageKey = (oppId: string) => `bnb_draft_extras_${company.id}_${oppId}`;
+
+  const readStoredGoogleDoc = (oppId: string): LinkedGoogleDoc | null => {
+    try {
+      const raw = localStorage.getItem(gdocStorageKey(oppId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<LinkedGoogleDoc>;
+      if (parsed.fileId && parsed.webViewLink && /^https?:\/\//i.test(parsed.webViewLink)) {
+        return {
+          fileId: parsed.fileId,
+          name: parsed.name || 'Tender Bid Draft',
+          webViewLink: parsed.webViewLink,
+          updatedAt: parsed.updatedAt || new Date().toISOString(),
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const storeLinkedGoogleDoc = (oppId: string, doc: LinkedGoogleDoc | null) => {
+    try {
+      if (!doc) {
+        localStorage.removeItem(gdocStorageKey(oppId));
+      } else {
+        localStorage.setItem(gdocStorageKey(oppId), JSON.stringify(doc));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const readStoredDraftExtras = (oppId: string): {
+    complianceChecklist: TenderDraftPackage['complianceChecklist'];
+    riskMitigationPlan: string;
+  } => {
+    try {
+      const raw = localStorage.getItem(draftExtrasStorageKey(oppId));
+      if (!raw) return { complianceChecklist: [], riskMitigationPlan: '' };
+      const parsed = JSON.parse(raw) as {
+        complianceChecklist?: TenderDraftPackage['complianceChecklist'];
+        riskMitigationPlan?: string;
+      };
+      return {
+        complianceChecklist: Array.isArray(parsed.complianceChecklist) ? parsed.complianceChecklist : [],
+        riskMitigationPlan: typeof parsed.riskMitigationPlan === 'string' ? parsed.riskMitigationPlan : '',
+      };
+    } catch {
+      return { complianceChecklist: [], riskMitigationPlan: '' };
+    }
+  };
+
+  const storeDraftExtras = (
+    oppId: string,
+    extras: {
+      complianceChecklist: TenderDraftPackage['complianceChecklist'];
+      riskMitigationPlan: string;
+    },
+  ) => {
+    try {
+      localStorage.setItem(draftExtrasStorageKey(oppId), JSON.stringify(extras));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const buildCurrentLetterheadInput = (opp: TenderOpportunity): DraftLetterheadInput => ({
+    company,
+    profile: {
+      cipcRegistrationNumber: existingProfile?.cipcRegistrationNumber || '',
+      csdNumber: profileForm.csdNumber || existingProfile?.csdNumber || '',
+      csdStatus: profileForm.csdStatus || existingProfile?.csdStatus,
+      bbbeeLevel: Number(profileForm.bbbeeLevel) || existingProfile?.bbbeeLevel || 0,
+      cidbGrade: profileForm.cidbGrade || existingProfile?.cidbGrade || '',
+      cidbCrsNumber: existingProfile?.cidbCrsNumber || '',
+      sarsTaxNumber: existingProfile?.sarsTaxNumber || '',
+      taxClearancePin: profileForm.taxClearancePin || existingProfile?.taxClearancePin || '',
+      uifReferenceNumber: existingProfile?.uifReferenceNumber || '',
+      coidaNumber: existingProfile?.coidaNumber || '',
+      physicalAddress: existingProfile?.physicalAddress || '',
+      contactPhone: existingProfile?.contactPhone || '',
+      primaryProvince: profileForm.primaryProvince || existingProfile?.primaryProvince || '',
+      alertEmail: existingProfile?.alertEmail || userProfile.email || '',
+    },
+    directors: companyDirectors,
+    opportunity: {
+      ...opp,
+      noticeType: inferNoticeType(opp),
+    },
+    coverLetter: draftEdit.coverLetter,
+    technicalMethodology: draftEdit.technicalMethodology,
+    pricingScheduleNotes: draftEdit.pricingScheduleNotes,
+    riskMitigationPlan: draftRiskPlan,
+    complianceChecklist: draftChecklist,
+    humanSubmissionNotice: draftNotice,
+  });
+
   const handleOpenDraftStudio = async (opp: TenderOpportunity, forceRegenerate = false) => {
     setDraftError(null);
+    setGoogleError(null);
+    setGoogleSuccess(null);
+    setGoogleConnected(Boolean(getWorkspaceAccessToken()));
+    setGoogleDocLink(readStoredGoogleDoc(opp.id));
+
     if (!forceRegenerate && (opp.draftCoverLetter || opp.draftMethodology)) {
+      const extras = readStoredDraftExtras(opp.id);
       setDraftModalOpp(opp);
       setDraftEdit({
         coverLetter: opp.draftCoverLetter,
         technicalMethodology: opp.draftMethodology,
         pricingScheduleNotes: opp.draftPricingNotes,
       });
-      setDraftChecklist([]);
-      setDraftRiskPlan('');
+      setDraftChecklist(extras.complianceChecklist);
+      setDraftRiskPlan(extras.riskMitigationPlan);
+      setDraftTab('preview');
       return;
     }
 
@@ -573,6 +915,7 @@ export function TenderAssistantView({
           procuringEntity: opp.procuringEntity,
           province: opp.province,
           category: opp.category,
+          noticeType: inferNoticeType(opp),
           closingDate: opp.closingDate,
           estimatedValue: opp.estimatedValue,
           currency: opp.currency,
@@ -580,6 +923,9 @@ export function TenderAssistantView({
         companyProfile: {
           ...buildProfilePayload(),
           companyName: company.name,
+          physicalAddress: existingProfile?.physicalAddress || '',
+          contactPhone: existingProfile?.contactPhone || '',
+          alertEmail: existingProfile?.alertEmail || userProfile.email || '',
         },
         evaluation: {
           qualified: opp.qualified,
@@ -600,8 +946,15 @@ export function TenderAssistantView({
         opp.id,
       );
 
-      setDraftChecklist(draft.complianceChecklist || []);
-      setDraftRiskPlan(draft.riskMitigationPlan || '');
+      const nextChecklist = draft.complianceChecklist || [];
+      const nextRiskPlan = draft.riskMitigationPlan || '';
+      storeDraftExtras(opp.id, {
+        complianceChecklist: nextChecklist,
+        riskMitigationPlan: nextRiskPlan,
+      });
+
+      setDraftChecklist(nextChecklist);
+      setDraftRiskPlan(nextRiskPlan);
       setDraftNotice(draft.humanSubmissionNotice || draftNotice);
       setDraftEdit({
         coverLetter: draft.coverLetter || '',
@@ -615,6 +968,7 @@ export function TenderAssistantView({
         draftMethodology: draft.technicalMethodology || '',
         draftPricingNotes: draft.pricingScheduleNotes || '',
       });
+      setDraftTab('preview');
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Bid draft generation failed.');
     } finally {
@@ -638,6 +992,10 @@ export function TenderAssistantView({
         },
         draftModalOpp.id,
       );
+      storeDraftExtras(draftModalOpp.id, {
+        complianceChecklist: draftChecklist,
+        riskMitigationPlan: draftRiskPlan,
+      });
       setDraftModalOpp({
         ...draftModalOpp,
         workflowStatus:
@@ -646,6 +1004,7 @@ export function TenderAssistantView({
         draftMethodology: draftEdit.technicalMethodology,
         draftPricingNotes: draftEdit.pricingScheduleNotes,
       });
+      setGoogleSuccess('Draft saved to your company workspace.');
     } catch (err) {
       setDraftError(err instanceof Error ? err.message : 'Failed to save draft changes.');
     } finally {
@@ -653,41 +1012,157 @@ export function TenderAssistantView({
     }
   };
 
-  const handleDownloadDraftPackage = () => {
-    if (!draftModalOpp) return;
-    const content = [
-      `BUILD AND BLOOM TENDER PREPARATION PACKAGE — ${draftModalOpp.referenceCode}`,
-      `Title: ${draftModalOpp.title}`,
-      `Procuring Entity: ${draftModalOpp.procuringEntity}`,
-      `Closing Date: ${draftModalOpp.closingDate}`,
-      `Company: ${company.name} (CSD: ${profileForm.csdNumber || 'Pending'}, B-BBEE Level ${profileForm.bbbeeLevel}, CIDB: ${profileForm.cidbGrade})`,
-      `Portal Handoff: ${draftModalOpp.portalUrl}`,
-      '',
-      '=== 1. COVER LETTER ===',
-      draftEdit.coverLetter,
-      '',
-      '=== 2. TECHNICAL METHODOLOGY & EXECUTION PLAN ===',
-      draftEdit.technicalMethodology,
-      '',
-      '=== 3. PRICING & BOQ NOTES ===',
-      draftEdit.pricingScheduleNotes,
-      draftRiskPlan ? `\n=== 4. RISK MITIGATION ===\n${draftRiskPlan}` : '',
-      draftChecklist.length > 0
-        ? `\n=== 5. SBD COMPLIANCE CHECKLIST ===\n${draftChecklist
-            .map((c) => `[${c.status}] ${c.formCode} — ${c.requirement}: ${c.note}`)
-            .join('\n')}`
-        : '',
-      '',
-      `NOTICE: ${draftNotice}`,
-    ].join('\n');
+  const handleConnectGoogleDocs = async (): Promise<string | null> => {
+    setGoogleError(null);
+    setGoogleSuccess(null);
+    setGoogleBusyAction('connect');
+    try {
+      const { accessToken } = await connectGoogleWorkspace();
+      setGoogleConnected(true);
+      setGoogleSuccess('Connected to Google Docs & Drive. You can now create and export editable drafts.');
+      return accessToken;
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user') {
+        return null;
+      }
+      if (code === 'auth/popup-blocked') {
+        setGoogleError('Popup was blocked by your browser. Allow popups for this site and try again.');
+      } else {
+        setGoogleError(
+          err instanceof Error ? err.message : 'Unable to connect Google Docs. Please try again.',
+        );
+      }
+      return null;
+    } finally {
+      setGoogleBusyAction(null);
+    }
+  };
 
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${draftModalOpp.referenceCode.replace(/[^a-zA-Z0-9_-]/g, '_')}_bid_draft.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleCreateOrUpdateGoogleDoc = async (mode: 'create' | 'update') => {
+    if (!draftModalOpp) return;
+    setGoogleError(null);
+    setGoogleSuccess(null);
+
+    let token = getWorkspaceAccessToken();
+    if (!token) {
+      token = await handleConnectGoogleDocs();
+      if (!token) return;
+    }
+
+    setGoogleBusyAction(mode === 'update' ? 'update-doc' : 'create-doc');
+    try {
+      const input = buildCurrentLetterheadInput(draftModalOpp);
+      const html = buildDraftDocumentHtml(input, { forGoogleDocs: true });
+      const title = buildDraftTitleForGoogleDocs(
+        company.name,
+        draftModalOpp.referenceCode,
+        input.opportunity.noticeType,
+      );
+
+      const linked =
+        mode === 'update' && googleDocLink?.fileId
+          ? await updateGoogleDocFromDraft(token, {
+              fileId: googleDocLink.fileId,
+              title,
+              html,
+            })
+          : await createGoogleDocFromDraft(token, { title, html });
+
+      setGoogleDocLink(linked);
+      storeLinkedGoogleDoc(draftModalOpp.id, linked);
+      setGoogleSuccess(
+        mode === 'update'
+          ? 'Updated your editable Google Doc with the latest draft and company letterhead.'
+          : 'Created an editable Google Doc with your company letterhead. Use Export to download as TXT, Word, or PDF.',
+      );
+    } catch (err) {
+      if (err instanceof GoogleWorkspaceAuthError) {
+        clearWorkspaceAccessToken();
+        setGoogleConnected(false);
+        setGoogleError(err.message);
+      } else {
+        setGoogleError(
+          err instanceof Error ? err.message : 'Unable to sync with Google Docs right now.',
+        );
+      }
+    } finally {
+      setGoogleBusyAction(null);
+      setConfirmUpdateGdocOpen(false);
+    }
+  };
+
+  const handleExportDraft = async (format: GoogleDocExportFormat) => {
+    if (!draftModalOpp) return;
+    setGoogleError(null);
+    setGoogleSuccess(null);
+
+    const input = buildCurrentLetterheadInput(draftModalOpp);
+    const noticeType = input.opportunity.noticeType;
+
+    // When a Google Doc exists and we have an active in-memory token, export directly from Google Drive
+    const activeToken = getWorkspaceAccessToken();
+    if (googleDocLink?.fileId && activeToken) {
+      setGoogleBusyAction(`export-${format}`);
+      try {
+        const blob = await exportGoogleDoc(activeToken, googleDocLink.fileId, format);
+        triggerBlobDownload(blob, sanitizeDraftFilename(draftModalOpp.referenceCode, noticeType, format));
+        setGoogleSuccess(`Exported "${googleDocLink.name}" from Google Docs as ${format.toUpperCase()}.`);
+        return;
+      } catch (err) {
+        if (err instanceof GoogleWorkspaceAuthError) {
+          clearWorkspaceAccessToken();
+          setGoogleConnected(false);
+          setGoogleError(
+            'Google Docs session expired. Reconnect to export live edits, or download the local copy below.',
+          );
+          return;
+        }
+        setGoogleError(
+          err instanceof Error
+            ? `Google Docs export failed (${err.message}). Downloading local letterhead copy instead.`
+            : 'Google Docs export failed.',
+        );
+      } finally {
+        setGoogleBusyAction(null);
+      }
+    }
+
+    // Local company-letterhead export (works offline or before connecting Google Docs)
+    if (format === 'txt') {
+      const content = buildDraftPlainText(input);
+      triggerBlobDownload(
+        new Blob([content], { type: 'text/plain;charset=utf-8' }),
+        sanitizeDraftFilename(draftModalOpp.referenceCode, noticeType, 'txt'),
+      );
+      setGoogleSuccess('Downloaded formatted company-letterhead draft as TXT.');
+      return;
+    }
+
+    if (format === 'docx') {
+      const wordHtml = buildDraftDocumentHtml(input, { forWord: true });
+      triggerBlobDownload(
+        new Blob(['\ufeff', wordHtml], { type: 'application/msword;charset=utf-8' }),
+        sanitizeDraftFilename(draftModalOpp.referenceCode, noticeType, 'doc'),
+      );
+      setGoogleSuccess(
+        'Downloaded Word-compatible letterhead draft (.doc). Create a Google Doc to export native .docx.',
+      );
+      return;
+    }
+
+    const printHtml = buildDraftDocumentHtml(input, { forGoogleDocs: false });
+    printDraftWithLetterhead(printHtml);
+    setGoogleSuccess('Opened print view with company letterhead. Choose "Save as PDF" to export PDF.');
+  };
+
+  const handlePrintLetterhead = () => {
+    if (!draftModalOpp) return;
+    const html = buildDraftDocumentHtml(buildCurrentLetterheadInput(draftModalOpp));
+    printDraftWithLetterhead(html);
   };
 
   const handleSaveProfileSubmit = async (e: React.FormEvent) => {
@@ -726,54 +1201,95 @@ export function TenderAssistantView({
   };
 
   const runOcrScan = async (file: File, expectedType: TenderDocType) => {
-    if (file.size > 5.5 * 1024 * 1024) {
-      setDocError('File exceeds 5.5MB AI OCR verification limit. Choose a smaller PDF or image.');
+    cancelOcrScan();
+    const resolvedMime = resolveComplianceMimeType(file.name, file.type);
+    if (!isSupportedComplianceMime(resolvedMime)) {
+      setOcrNotice(
+        'Unsupported file format for AI OCR. Please upload a PDF, PNG, JPG, or WEBP document.',
+      );
       return;
     }
+    if (file.size === 0) {
+      setDocError('The selected file is empty (0 bytes). Choose a valid document.');
+      return;
+    }
+    if (file.size > MAX_OCR_FILE_BYTES) {
+      setOcrNotice(
+        'File exceeds the 5.5MB AI OCR auto-read limit. You can still save it now by entering details manually.',
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
     setOcrScanning(true);
     setDocError(null);
+    setOcrNotice(null);
+
     try {
       const base64Data = await fileToBase64(file);
-      const { verification } = await verifyComplianceDocumentOcr({
-        fileName: file.name,
-        mimeType: file.type || 'application/pdf',
-        base64Data,
-        expectedDocType: expectedType,
-      });
+      if (controller.signal.aborted) return;
 
-      const expiry = /^\d{4}-\d{2}-\d{2}$/.test(verification.expiryDate)
-        ? verification.expiryDate
-        : docForm.expirationDate;
-
-      const computedStatus: TenderDocStatus = !verification.isComplete
-        ? 'expiring'
-        : computeDocStatusFromExpiry(expiry);
-
-      setDocForm((prev) => ({
-        ...prev,
-        registrationOrPin: verification.registrationOrPin || prev.registrationOrPin,
-        issuer: verification.issuer || prev.issuer,
-        expirationDate: expiry,
-        status: computedStatus,
-        ocrNotes: verification.verificationNotes || '',
-      }));
-    } catch (err) {
-      setDocError(
-        err instanceof Error
-          ? `OCR Verification warning: ${err.message}. You may still fill fields manually.`
-          : 'OCR verification failed.',
+      const { verification } = await verifyComplianceDocumentOcr(
+        {
+          fileName: file.name,
+          mimeType: resolvedMime,
+          base64Data,
+          expectedDocType: expectedType,
+        },
+        controller.signal,
       );
+      if (controller.signal.aborted) return;
+
+      setDocForm((prev) => {
+        const expiry = /^\d{4}-\d{2}-\d{2}$/.test(verification.expiryDate)
+          ? verification.expiryDate
+          : prev.expirationDate;
+        const computedStatus: TenderDocStatus = !verification.isComplete
+          ? 'expiring'
+          : computeDocStatusFromExpiry(expiry);
+        return {
+          ...prev,
+          registrationOrPin: verification.registrationOrPin || prev.registrationOrPin,
+          issuer: verification.issuer || prev.issuer,
+          expirationDate: expiry,
+          status: computedStatus,
+          ocrNotes: verification.verificationNotes || prev.ocrNotes,
+        };
+      });
+      setOcrNotice(
+        verification.isComplete
+          ? 'AI OCR extracted document details. Review and click Save Document.'
+          : 'AI OCR scanned the file with notes. Please double-check fields before saving.',
+      );
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const msg = formatUserFacingError(err, 'AI OCR is temporarily unavailable.');
+      setOcrNotice(`Auto-read unavailable (${msg}). You can still save this document with manual details.`);
     } finally {
-      setOcrScanning(false);
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+        setOcrScanning(false);
+      }
     }
   };
 
   const handleSelectVaultFile = async (file: File | null) => {
-    setSelectedFile(file);
+    cancelOcrScan();
     setDocError(null);
-    if (file) {
-      await runOcrScan(file, docForm.docType);
+    setOcrNotice(null);
+    if (!file) {
+      setSelectedFile(null);
+      return;
     }
+    const resolvedMime = resolveComplianceMimeType(file.name, file.type);
+    if (!isSupportedComplianceMime(resolvedMime)) {
+      setSelectedFile(null);
+      setDocError('Unsupported document format. Please select a PDF, PNG, JPG, or WEBP file.');
+      return;
+    }
+    setSelectedFile(file);
+    await runOcrScan(file, docForm.docType);
   };
 
   const handleUploadVaultDoc = async (e: React.FormEvent) => {
@@ -782,14 +1298,20 @@ export function TenderAssistantView({
       setDocError('Select or drop a PDF/image compliance document first.');
       return;
     }
+    const resolvedMime = resolveComplianceMimeType(selectedFile.name, selectedFile.type);
+    if (!isSupportedComplianceMime(resolvedMime)) {
+      setDocError('Unsupported document format. Please select a PDF, PNG, JPG, or WEBP file.');
+      return;
+    }
+    cancelOcrScan();
     setDocSaving(true);
     setDocError(null);
     try {
       const docId = await onSaveVaultDoc({
         docType: docForm.docType,
-        fileName: selectedFile.name,
+        fileName: selectedFile.name || 'compliance-document.pdf',
         fileSizeBytes: selectedFile.size,
-        mimeType: selectedFile.type || 'application/pdf',
+        mimeType: resolvedMime,
         registrationOrPin: docForm.registrationOrPin.trim(),
         issuer: docForm.issuer.trim() || 'Issuing Authority',
         expirationDate: docForm.expirationDate,
@@ -797,8 +1319,7 @@ export function TenderAssistantView({
         ocrNotes: docForm.ocrNotes.trim(),
       });
       await storeComplianceFileBlob(docId, selectedFile);
-      setDocModalOpen(false);
-      setSelectedFile(null);
+      closeDocModal();
       setDocForm({
         docType: 'CSD Summary Report',
         registrationOrPin: '',
@@ -808,7 +1329,7 @@ export function TenderAssistantView({
         ocrNotes: '',
       });
     } catch (err) {
-      setDocError(err instanceof Error ? err.message : 'Unable to save compliance document.');
+      setDocError(formatUserFacingError(err, 'Unable to save compliance document.'));
     } finally {
       setDocSaving(false);
     }
@@ -875,7 +1396,7 @@ export function TenderAssistantView({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Analyze Custom RFP</span>
+            <span>Analyze Tender / RFQ</span>
           </button>
         </div>
       </div>
@@ -959,77 +1480,187 @@ export function TenderAssistantView({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Live National Treasury OCDS Tender Feed
+                  Live National Treasury Tender &amp; RFQ Feed
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Real-time public procurement releases from ocds-api.etenders.gov.za matched against your CSD, B-BBEE, and CIDB profile
+                  Real-time Tenders (RFB/RFP) and Requests for Quotation (RFQ) from ocds-api.etenders.gov.za matched against your CSD, B-BBEE, and CIDB profile
                 </p>
               </div>
               {feedMeta && (
                 <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums whitespace-nowrap shrink-0">
-                  {discoveredTenders.length} matched / {feedMeta.totalRaw} releases
+                  {visibleDiscoveredTenders.length} shown · {noticeCounts.tenders} tenders · {noticeCounts.rfqs} RFQs / {feedMeta.totalRaw} releases
                 </span>
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-              <div className="lg:col-span-2 relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={keyword}
-                  onChange={(e) => setKeyword(e.target.value)}
-                  placeholder="Keyword (e.g. civil, roof, water, CIDB)..."
-                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
+            {/* Notice Type Segmented Toggle */}
+            <div
+              className="flex flex-wrap items-center gap-2"
+              role="group"
+              aria-label="Filter procurement notice type"
+            >
+              {(
+                [
+                  { key: 'all', label: 'All Opportunities', count: noticeCounts.all },
+                  { key: 'tender', label: 'Tenders (RFB/RFP)', count: noticeCounts.tenders },
+                  { key: 'rfq', label: 'RFQs (Quotations)', count: noticeCounts.rfqs },
+                ] as const
+              ).map((option) => {
+                const active = noticeTypeFilter === option.key;
+                return (
+                  <button
+                    key={option.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setNoticeTypeFilter(option.key)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-slate-900 text-white border-slate-900 dark:bg-blue-600 dark:border-blue-600'
+                        : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span>{option.label}</span>
+                    <span
+                      className={`font-mono tabular-nums ${
+                        active ? 'text-slate-200 dark:text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      ({option.count})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={tenderNumberQuery}
+                    onChange={(e) => setTenderNumberQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleFetchLiveTenders();
+                      }
+                    }}
+                    placeholder="Tender / RFQ number, ID, or OCID (e.g. 05-2026/2027, 183120)"
+                    aria-label="Search by tender number, RFQ number, ID, or OCID"
+                    className="w-full pl-9 pr-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={keyword}
+                    onChange={(e) => setKeyword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleFetchLiveTenders();
+                      }
+                    }}
+                    placeholder="Keyword, scope, or entity (e.g. civil, roof, clinic, municipality)"
+                    aria-label="Search tenders and RFQs by keyword or entity"
+                    className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
               </div>
 
-              <select
-                value={provinceFilter}
-                onChange={(e) => setProvinceFilter(e.target.value)}
-                aria-label="Filter by province"
-                className="px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-              >
-                <option value="all">All Provinces</option>
-                {SA_PROVINCES.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+                <select
+                  value={provinceFilter}
+                  onChange={(e) => setProvinceFilter(e.target.value)}
+                  aria-label="Filter by province"
+                  className="px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="all">All Provinces</option>
+                  {SA_PROVINCES.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
 
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                aria-label="Filter by procurement category"
-                className="px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-              >
-                <option value="construction">Construction & Works</option>
-                <option value="all">All Categories</option>
-                <option value="works">Works Only</option>
-                <option value="services">Services</option>
-                <option value="goods">Goods</option>
-              </select>
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  aria-label="Filter by procurement category"
+                  className="px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="all">All Categories</option>
+                  <option value="construction">Construction &amp; Works</option>
+                  <option value="works">Works Only</option>
+                  <option value="services">Services</option>
+                  <option value="goods">Goods</option>
+                </select>
 
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                aria-label="Published from date"
-                className="px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 tabular-nums"
-              />
+                <input
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  aria-label="Published from date"
+                  title="Published from date"
+                  className="px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 tabular-nums"
+                />
 
-              <button
-                type="button"
-                onClick={handleFetchLiveTenders}
-                disabled={discovering}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-              >
-                <Radar className={`w-4 h-4 ${discovering ? 'animate-spin' : ''}`} />
-                <span>{discovering ? 'Fetching...' : 'Fetch Feed'}</span>
-              </button>
+                <input
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  aria-label="Published to date"
+                  title="Published to date"
+                  className="px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 tabular-nums"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const resetFrom = isoOffset(-45);
+                    const resetTo = isoOffset(0);
+                    setTenderNumberQuery('');
+                    setKeyword('');
+                    setProvinceFilter('all');
+                    setCategoryFilter('all');
+                    setNoticeTypeFilter('all');
+                    setDateFrom(resetFrom);
+                    setDateTo(resetTo);
+                    void handleFetchLiveTenders({
+                      tenderNumber: '',
+                      keyword: '',
+                      province: 'all',
+                      category: 'all',
+                      dateFrom: resetFrom,
+                      dateTo: resetTo,
+                    });
+                  }}
+                  className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                >
+                  Clear Filters
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleFetchLiveTenders()}
+                  disabled={discovering}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  <Radar className={`w-4 h-4 ${discovering ? 'animate-spin' : ''}`} />
+                  <span>{discovering ? 'Searching...' : 'Search Feed'}</span>
+                </button>
+              </div>
             </div>
           </div>
+
+          {feedWarning && !discoverError && (
+            <div className="bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl px-4 py-3 text-xs text-amber-900 dark:text-amber-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{feedWarning}</span>
+            </div>
+          )}
 
           {discoverError && (
             <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded-xl p-4 text-sm text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1039,12 +1670,12 @@ export function TenderAssistantView({
                 onClick={() => setCustomModalOpen(true)}
                 className="text-xs font-semibold underline whitespace-nowrap shrink-0"
               >
-                Evaluate a Custom Tender Instead
+                Analyze a Custom Tender / RFQ Instead
               </button>
             </div>
           )}
 
-          {/* Discovered Tenders List */}
+          {/* Discovered Tenders & RFQs List */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             {discovering ? (
               <div className="p-8 space-y-4">
@@ -1052,21 +1683,28 @@ export function TenderAssistantView({
                   <div key={i} className="h-20 bg-slate-100 dark:bg-slate-800/60 rounded-lg animate-pulse" />
                 ))}
               </div>
-            ) : discoveredTenders.length === 0 ? (
+            ) : visibleDiscoveredTenders.length === 0 ? (
               <div className="p-10 text-center space-y-3">
                 <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  No OCDS releases matched your current filters.
+                  {noticeTypeFilter === 'rfq'
+                    ? 'No RFQs matched your current filters.'
+                    : noticeTypeFilter === 'tender'
+                      ? 'No tenders matched your current filters.'
+                      : 'No OCDS tender or RFQ releases matched your current filters.'}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Try widening the published date range, selecting &quot;All Categories&quot;, or analyzing a custom RFP document directly.
+                  Try widening the published date range, switching notice type to &quot;All Opportunities&quot;, or analyzing a custom Tender or RFQ directly.
                 </p>
-                <div className="flex items-center justify-center gap-3 pt-1">
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
                   <button
                     type="button"
                     onClick={() => {
                       setCategoryFilter('all');
                       setProvinceFilter('all');
+                      setNoticeTypeFilter('all');
+                      setTenderNumberQuery('');
                       setKeyword('');
+                      void handleFetchLiveTenders({ province: 'all', category: 'all', keyword: '', tenderNumber: '' });
                     }}
                     className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
@@ -1077,15 +1715,17 @@ export function TenderAssistantView({
                     onClick={() => setCustomModalOpen(true)}
                     className="px-3.5 py-2 text-xs font-medium bg-blue-700 text-white rounded-lg hover:bg-blue-800"
                   >
-                    Analyze Custom Tender
+                    Analyze Custom Tender / RFQ
                   </button>
                 </div>
               </div>
             ) : (
               <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                {discoveredTenders.map((t) => {
+                {visibleDiscoveredTenders.map((t) => {
                   const tracked = tenderOpportunities.find((o) => o.ocid === t.ocid);
                   const closingDays = getDaysUntil(t.closingDate);
+                  const noticeType = inferNoticeType(t);
+                  const isRfq = noticeType === 'rfq';
                   return (
                     <div
                       key={t.ocid}
@@ -1093,15 +1733,45 @@ export function TenderAssistantView({
                     >
                       <div className="space-y-1.5 min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <span
+                            className={`font-mono font-semibold uppercase tracking-wide ${
+                              isRfq
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-blue-700 dark:text-blue-400'
+                            }`}
+                          >
+                            {isRfq ? 'RFQ' : 'Tender'}
+                          </span>
+                          <span aria-hidden="true">·</span>
                           <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
                             {t.referenceCode}
                           </span>
+                          {t.tenderId && t.tenderId !== t.referenceCode && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-slate-500 dark:text-slate-400">
+                                ID {t.tenderId}
+                              </span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span>{t.procuringEntity}</span>
                           <span aria-hidden="true">·</span>
                           <span>{t.province}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="uppercase">{t.category}</span>
+                          {t.category && t.category !== 'unspecified' && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="uppercase">{t.category}</span>
+                            </>
+                          )}
+                          {t.procurementMethodDetails && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-500 dark:text-slate-400">
+                                {t.procurementMethodDetails}
+                              </span>
+                            </>
+                          )}
                         </div>
                         <h3 className="text-sm font-semibold text-slate-900 dark:text-white leading-snug">
                           {t.title}
@@ -1214,6 +1884,31 @@ export function TenderAssistantView({
             </p>
           </div>
 
+          {/* Pipeline manual search & briefing session filter */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={pipelineSearch}
+                onChange={(e) => setPipelineSearch(e.target.value)}
+                placeholder="Search tracked bids by tender number, entity, title, or enquiry contact..."
+                aria-label="Search tracked bids"
+                className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+            <select
+              value={pipelineBriefingFilter}
+              onChange={(e) => setPipelineBriefingFilter(e.target.value as 'all' | 'yes' | 'no')}
+              aria-label="Filter by briefing session"
+              className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+            >
+              <option value="all">Briefing: All</option>
+              <option value="yes">Briefing: Yes</option>
+              <option value="no">Briefing: No</option>
+            </select>
+          </div>
+
           {filteredOpportunities.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-3">
               <p className="text-sm font-medium text-slate-900 dark:text-white">
@@ -1245,6 +1940,21 @@ export function TenderAssistantView({
                     <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
                       <div className="space-y-1.5 min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
+                          {(() => {
+                            const oppType = inferNoticeType(opp);
+                            return (
+                              <span
+                                className={`font-mono font-semibold uppercase tracking-wide ${
+                                  oppType === 'rfq'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-blue-700 dark:text-blue-400'
+                                }`}
+                              >
+                                {oppType === 'rfq' ? 'RFQ' : 'Tender'}
+                              </span>
+                            );
+                          })()}
+                          <span aria-hidden="true">·</span>
                           <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                             {opp.referenceCode}
                           </span>
@@ -1316,6 +2026,29 @@ export function TenderAssistantView({
                             </p>
                           )}
                         </div>
+                      </div>
+                    </div>
+
+                    {/* Enquiry Contact & Briefing Session Summary Row */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg px-3.5 py-2.5">
+                      <div>
+                        <span className="text-slate-500 dark:text-slate-400 font-medium">Briefing Session: </span>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          {opp.briefingSession ? 'Yes' : 'No'}
+                        </span>
+                        {opp.briefingSession && opp.briefingSessionDate && (
+                          <span className="ml-1.5 font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                            ({opp.briefingSessionDate})
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate">
+                        <span className="text-slate-500 dark:text-slate-400 font-medium">Enquiries: </span>
+                        <span className="text-slate-800 dark:text-slate-200">
+                          {[opp.enquiryContactName, opp.enquiryContactPhone, opp.enquiryContactEmail]
+                            .filter(Boolean)
+                            .join(' · ') || 'Not added yet'}
+                        </span>
                       </div>
                     </div>
 
@@ -1419,6 +2152,17 @@ export function TenderAssistantView({
                           <span>Official Portal</span>
                           <ExternalLink className="w-3.5 h-3.5" />
                         </a>
+
+                        {!isLocked && (
+                          <button
+                            type="button"
+                            onClick={() => openEditDetailsModal(opp)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <PencilLine className="w-3.5 h-3.5" />
+                            <span>Enquiry &amp; Briefing</span>
+                          </button>
+                        )}
 
                         {!isLocked && (
                           <button
@@ -1778,8 +2522,16 @@ export function TenderAssistantView({
       <Modal
         open={Boolean(evalModalData)}
         onClose={() => setEvalModalData(null)}
-        title={evalModalData ? `Qualification Match: ${evalModalData.tender.referenceCode}` : ''}
-        subtitle={evalModalData?.tender.procuringEntity}
+        title={
+          evalModalData
+            ? `${inferNoticeType(evalModalData.tender) === 'rfq' ? 'RFQ' : 'Tender'} Match: ${evalModalData.tender.referenceCode}`
+            : ''
+        }
+        subtitle={
+          evalModalData
+            ? `${evalModalData.tender.procuringEntity}${evalModalData.tender.procurementMethodDetails ? ` · ${evalModalData.tender.procurementMethodDetails}` : ''}`
+            : undefined
+        }
         maxWidthClass="max-w-2xl"
       >
         {evalModalData && (
@@ -1899,22 +2651,41 @@ export function TenderAssistantView({
           setCustomModalOpen(false);
           onCloseExternalCreate?.();
         }}
-        title="Analyze Custom Tender / RFP"
-        subtitle="Paste tender details from municipal bulletins or private RFPs to evaluate qualification and generate a bid draft."
+        title="Analyze Custom Tender / RFQ"
+        subtitle="Paste tender or RFQ details from municipal bulletins, email invitations, or private requests to evaluate qualification and generate a response draft."
         maxWidthClass="max-w-xl"
       >
         <form onSubmit={handleAnalyzeCustomTender} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Notice Type
+            </label>
+            <select
+              value={customForm.noticeType}
+              onChange={(e) =>
+                setCustomForm({
+                  ...customForm,
+                  noticeType: e.target.value as ProcurementNoticeType,
+                })
+              }
+              className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+            >
+              <option value="tender">Tender / RFB / RFP (Formal Bid)</option>
+              <option value="rfq">RFQ (Request for Quotation)</option>
+            </select>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Tender Reference Code
+                {customForm.noticeType === 'rfq' ? 'RFQ Reference Code' : 'Tender Reference Code'}
               </label>
               <input
                 type="text"
                 maxLength={VALIDATION_LIMITS.tenderRefMax}
                 value={customForm.referenceCode}
                 onChange={(e) => setCustomForm({ ...customForm, referenceCode: e.target.value })}
-                placeholder="e.g. SCM/DPW/2026-041"
+                placeholder={customForm.noticeType === 'rfq' ? 'e.g. RFQ/2026-041' : 'e.g. SCM/DPW/2026-041'}
                 className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
               />
             </div>
@@ -1934,7 +2705,7 @@ export function TenderAssistantView({
 
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Tender Title *
+              {customForm.noticeType === 'rfq' ? 'RFQ Title *' : 'Tender Title *'}
             </label>
             <input
               type="text"
@@ -1942,7 +2713,11 @@ export function TenderAssistantView({
               maxLength={VALIDATION_LIMITS.tenderTitleMax}
               value={customForm.title}
               onChange={(e) => setCustomForm({ ...customForm, title: e.target.value })}
-              placeholder="e.g. Construction of Regional Clinic & Bulk Civil Works (CIDB 7GB)"
+              placeholder={
+                customForm.noticeType === 'rfq'
+                  ? 'e.g. Plumbing Maintenance & Leak Repairs at Regional Office'
+                  : 'e.g. Construction of Regional Clinic & Bulk Civil Works (CIDB 7GB)'
+              }
               className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
             />
           </div>
@@ -2007,6 +2782,90 @@ export function TenderAssistantView({
             </div>
           </div>
 
+          {/* Tender Enquiry Contact Details & Briefing Session */}
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+              Enquiry Contact &amp; Briefing Session
+            </h4>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Contact Person
+                </label>
+                <input
+                  type="text"
+                  maxLength={VALIDATION_LIMITS.tenderEnquiryNameMax}
+                  value={customForm.enquiryContactName}
+                  onChange={(e) => setCustomForm({ ...customForm, enquiryContactName: e.target.value })}
+                  placeholder="e.g. Ms. N. Mokoena"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Enquiry Email
+                </label>
+                <input
+                  type="email"
+                  maxLength={VALIDATION_LIMITS.emailMax}
+                  value={customForm.enquiryContactEmail}
+                  onChange={(e) => setCustomForm({ ...customForm, enquiryContactEmail: e.target.value })}
+                  placeholder="tenders@entity.gov.za"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Enquiry Phone
+                </label>
+                <input
+                  type="tel"
+                  maxLength={VALIDATION_LIMITS.phoneMax}
+                  value={customForm.enquiryContactPhone}
+                  onChange={(e) => setCustomForm({ ...customForm, enquiryContactPhone: e.target.value })}
+                  placeholder="+27 11 555 0199"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Briefing Session Required?
+                </label>
+                <select
+                  value={customForm.briefingSession ? 'yes' : 'no'}
+                  onChange={(e) =>
+                    setCustomForm({
+                      ...customForm,
+                      briefingSession: e.target.value === 'yes',
+                      briefingSessionDate: e.target.value === 'yes' ? customForm.briefingSessionDate : '',
+                    })
+                  }
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  <option value="no">No</option>
+                  <option value="yes">Yes</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Briefing Session Date {customForm.briefingSession ? '*' : ''}
+                </label>
+                <input
+                  type="date"
+                  disabled={!customForm.briefingSession}
+                  required={customForm.briefingSession}
+                  value={customForm.briefingSessionDate}
+                  onChange={(e) => setCustomForm({ ...customForm, briefingSessionDate: e.target.value })}
+                  className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
+          </div>
+
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Scope & Mandatory Criteria (CIDB, briefing, B-BBEE rules)
@@ -2053,124 +2912,318 @@ export function TenderAssistantView({
         onClose={() => setDraftModalOpp(null)}
         title={draftModalOpp ? `Bid Draft Studio — ${draftModalOpp.referenceCode}` : ''}
         subtitle={draftModalOpp?.title}
-        maxWidthClass="max-w-4xl"
+        maxWidthClass="max-w-5xl"
       >
         {draftModalOpp && (
-          <div className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
-            <div className="bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 rounded-lg p-3.5 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
-              <FileCheck2 className="w-4 h-4 mt-0.5 shrink-0" />
-              <span>{draftNotice}</span>
+          <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
+            {/* Mode Switcher & Google Docs Action Bar */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900 p-0.5 self-start">
+                <button
+                  type="button"
+                  onClick={() => setDraftTab('preview')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    draftTab === 'preview'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Letterhead Preview</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDraftTab('edit')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    draftTab === 'edit'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <PencilLine className="w-3.5 h-3.5" />
+                  <span>Edit Draft</span>
+                </button>
+              </div>
+
+              {/* Google Docs Connection & Creation */}
+              <div className="flex flex-wrap items-center gap-2">
+                {!googleConnected ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleConnectGoogleDocs()}
+                    disabled={googleBusyAction !== null}
+                    className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-sm whitespace-nowrap shrink-0 disabled:opacity-60"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 48 48"
+                      className="w-4 h-4 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                    </svg>
+                    <span>
+                      {googleBusyAction === 'connect' ? 'Connecting...' : 'Connect Google Docs'}
+                    </span>
+                  </button>
+                ) : null}
+
+                {googleDocLink ? (
+                  <>
+                    <a
+                      href={googleDocLink.webViewLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg text-blue-800 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/50 whitespace-nowrap shrink-0"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Open in Google Docs</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUpdateGdocOpen(true)}
+                      disabled={googleBusyAction !== null}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${googleBusyAction === 'update-doc' ? 'animate-spin' : ''}`} />
+                      <span>Update Doc</span>
+                    </button>
+                  </>
+                ) : null}
+
+                {googleConnected && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateOrUpdateGoogleDoc('create')}
+                    disabled={googleBusyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-700 hover:bg-blue-800 text-white rounded-lg whitespace-nowrap shrink-0 disabled:opacity-60"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>
+                      {googleBusyAction === 'create-doc'
+                        ? 'Creating Google Doc...'
+                        : googleDocLink
+                          ? 'New Copy in Docs'
+                          : 'Create Editable Google Doc'}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  1. Executive Cover Letter & Bid Declaration Intro
-                </label>
-                <textarea
-                  rows={5}
-                  maxLength={VALIDATION_LIMITS.tenderDraftBodyMax}
-                  disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
-                  value={draftEdit.coverLetter}
-                  onChange={(e) => setDraftEdit({ ...draftEdit, coverLetter: e.target.value })}
-                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
-                />
+            {googleError && (
+              <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded-lg px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300 flex items-center justify-between gap-3">
+                <span>{googleError}</span>
+                {!googleConnected && (
+                  <button
+                    type="button"
+                    onClick={() => void handleConnectGoogleDocs()}
+                    className="font-semibold underline whitespace-nowrap shrink-0"
+                  >
+                    Reconnect
+                  </button>
+                )}
               </div>
+            )}
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  2. Technical Methodology & Project Execution Plan
-                </label>
-                <textarea
-                  rows={6}
-                  maxLength={VALIDATION_LIMITS.tenderDraftBodyMax}
-                  disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
-                  value={draftEdit.technicalMethodology}
-                  onChange={(e) =>
-                    setDraftEdit({ ...draftEdit, technicalMethodology: e.target.value })
-                  }
-                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
-                />
+            {googleSuccess && (
+              <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded-lg px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{googleSuccess}</span>
               </div>
+            )}
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  3. Pricing Schedule & BOQ Notes
-                </label>
-                <textarea
-                  rows={4}
-                  maxLength={VALIDATION_LIMITS.tenderDraftPricingMax}
-                  disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
-                  value={draftEdit.pricingScheduleNotes}
-                  onChange={(e) =>
-                    setDraftEdit({ ...draftEdit, pricingScheduleNotes: e.target.value })
-                  }
-                  className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
-                />
-              </div>
-            </div>
-
-            {draftChecklist.length > 0 && (
-              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  SBD Returnable Forms Checklist
+            {draftTab === 'preview' ? (
+              <DraftLetterheadPreview input={buildCurrentLetterheadInput(draftModalOpp)} />
+            ) : (
+              <div className="space-y-4">
+                <div className="bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 rounded-lg p-3.5 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
+                  <FileCheck2 className="w-4 h-4 mt-0.5 shrink-0" />
+                  <span>
+                    {draftNotice} Company letterhead details ({company.name}
+                    {existingProfile?.cidbGrade ? ` · CIDB ${existingProfile.cidbGrade}` : ''}
+                    {existingProfile?.csdNumber ? ` · CSD ${existingProfile.csdNumber}` : ''}) are automatically added when previewing, printing, creating a Google Doc, or exporting.
+                  </span>
                 </div>
-                <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                  {draftChecklist.map((item, idx) => (
-                    <div key={idx} className="px-4 py-2.5 flex items-start justify-between gap-4">
-                      <div>
-                        <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                          {item.formCode}
-                        </span>
-                        <span className="mx-1.5 text-slate-400">·</span>
-                        <span className="font-medium text-slate-800 dark:text-slate-200">
-                          {item.requirement}
-                        </span>
-                        <p className="text-slate-500 dark:text-slate-400 mt-0.5">{item.note}</p>
-                      </div>
-                      <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
-                        {item.status}
+
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        1. Executive Cover Letter &amp; Bid Declaration
+                      </label>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {draftEdit.coverLetter.length}/{VALIDATION_LIMITS.tenderDraftBodyMax}
                       </span>
                     </div>
-                  ))}
+                    <textarea
+                      rows={6}
+                      maxLength={VALIDATION_LIMITS.tenderDraftBodyMax}
+                      disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
+                      value={draftEdit.coverLetter}
+                      onChange={(e) => setDraftEdit({ ...draftEdit, coverLetter: e.target.value })}
+                      className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        2. Technical Methodology &amp; Project Execution Plan
+                      </label>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {draftEdit.technicalMethodology.length}/{VALIDATION_LIMITS.tenderDraftBodyMax}
+                      </span>
+                    </div>
+                    <textarea
+                      rows={7}
+                      maxLength={VALIDATION_LIMITS.tenderDraftBodyMax}
+                      disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
+                      value={draftEdit.technicalMethodology}
+                      onChange={(e) =>
+                        setDraftEdit({ ...draftEdit, technicalMethodology: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        3. Pricing Schedule &amp; BOQ Notes (ZAR / SI Metric)
+                      </label>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {draftEdit.pricingScheduleNotes.length}/{VALIDATION_LIMITS.tenderDraftPricingMax}
+                      </span>
+                    </div>
+                    <textarea
+                      rows={4}
+                      maxLength={VALIDATION_LIMITS.tenderDraftPricingMax}
+                      disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
+                      value={draftEdit.pricingScheduleNotes}
+                      onChange={(e) =>
+                        setDraftEdit({ ...draftEdit, pricingScheduleNotes: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      4. Risk Mitigation, Quality &amp; SHEQ Controls
+                    </label>
+                    <textarea
+                      rows={4}
+                      disabled={draftModalOpp.workflowStatus === 'submitted-portal'}
+                      value={draftRiskPlan}
+                      onChange={(e) => setDraftRiskPlan(e.target.value)}
+                      placeholder="- Add key site, OHS, weather, and supply-chain mitigations..."
+                      className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 leading-relaxed"
+                    />
+                  </div>
                 </div>
+
+                {draftChecklist.length > 0 && (
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                    <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      5. SBD Returnable Forms Checklist
+                    </div>
+                    <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                      {draftChecklist.map((item, idx) => (
+                        <div key={idx} className="px-4 py-2.5 flex items-start justify-between gap-4">
+                          <div>
+                            <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                              {item.formCode}
+                            </span>
+                            <span className="mx-1.5 text-slate-400">·</span>
+                            <span className="font-medium text-slate-800 dark:text-slate-200">
+                              {item.requirement}
+                            </span>
+                            <p className="text-slate-500 dark:text-slate-400 mt-0.5">{item.note}</p>
+                          </div>
+                          <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+                            {item.status}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             {draftError && <p className="text-xs text-red-700 dark:text-red-400">{draftError}</p>}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleDownloadDraftPackage}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download Package</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Print</span>
-                </button>
+            {/* Export & Primary Actions Footer */}
+            <div className="flex flex-col gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mr-1">
+                    Export{googleDocLink && googleConnected ? ' from Google Docs' : ' Letterhead'}:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportDraft('txt')}
+                    disabled={googleBusyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-60"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5" />
+                    <span>{googleBusyAction === 'export-txt' ? 'Exporting...' : 'TXT'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportDraft('docx')}
+                    disabled={googleBusyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-60"
+                  >
+                    <FileDown className="w-3.5 h-3.5" />
+                    <span>
+                      {googleBusyAction === 'export-docx'
+                        ? 'Exporting...'
+                        : googleDocLink && googleConnected
+                          ? 'Word (.docx)'
+                          : 'Word (.doc)'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportDraft('pdf')}
+                    disabled={googleBusyAction !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-60"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{googleBusyAction === 'export-pdf' ? 'Exporting...' : 'PDF'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePrintLetterhead}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print</span>
+                  </button>
+                </div>
+
                 {draftModalOpp.workflowStatus !== 'submitted-portal' && (
                   <button
                     type="button"
                     onClick={() => handleOpenDraftStudio(draftModalOpp, true)}
                     disabled={draftGeneratingId === draftModalOpp.id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-60"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>Regenerate AI Draft</span>
+                    <span>
+                      {draftGeneratingId === draftModalOpp.id ? 'Regenerating...' : 'Regenerate AI Draft'}
+                    </span>
                   </button>
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-end gap-2.5">
                 <a
                   href={safePortalUrl(draftModalOpp.portalUrl)}
                   target="_blank"
@@ -2201,7 +3254,7 @@ export function TenderAssistantView({
          ========================================================= */}
       <Modal
         open={docModalOpen}
-        onClose={() => setDocModalOpen(false)}
+        onClose={closeDocModal}
         title="Upload & AI-Verify Compliance Certificate"
         subtitle="Gemini OCR extracts PIN/certificate numbers, issuer, and expiry date automatically."
         maxWidthClass="max-w-lg"
@@ -2253,9 +3306,13 @@ export function TenderAssistantView({
                 <span>{ocrScanning ? 'Running AI OCR...' : selectedFile ? 'Change File' : 'Browse File'}</span>
                 <input
                   type="file"
-                  accept=".pdf,image/png,image/jpeg,image/webp"
+                  accept={COMPLIANCE_FILE_ACCEPT}
                   className="hidden"
-                  onChange={(e) => void handleSelectVaultFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    const nextFile = e.target.files?.[0] || null;
+                    e.target.value = '';
+                    void handleSelectVaultFile(nextFile);
+                  }}
                 />
               </label>
               {selectedFile && !ocrScanning && (
@@ -2347,22 +3404,32 @@ export function TenderAssistantView({
             />
           </div>
 
-          {docError && <p className="text-xs text-red-700 dark:text-red-400">{docError}</p>}
+          {ocrNotice && (
+            <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-lg px-3 py-2">
+              {ocrNotice}
+            </p>
+          )}
+
+          {docError && (
+            <p className="text-xs text-red-700 dark:text-red-400" role="alert">
+              {docError}
+            </p>
+          )}
 
           <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
             <button
               type="button"
-              onClick={() => setDocModalOpen(false)}
+              onClick={closeDocModal}
               className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={docSaving || ocrScanning}
+              disabled={docSaving}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60"
             >
-              {docSaving ? 'Saving to Vault...' : 'Save Document'}
+              {docSaving ? 'Saving to Vault...' : ocrScanning ? 'Save Document Now' : 'Save Document'}
             </button>
           </div>
         </form>
@@ -2462,6 +3529,138 @@ export function TenderAssistantView({
           }
         }}
       />
+      <ConfirmDialog
+        open={confirmUpdateGdocOpen}
+        onClose={() => setConfirmUpdateGdocOpen(false)}
+        title="Update Existing Google Doc?"
+        message={
+          googleDocLink
+            ? `This will replace the contents of "${googleDocLink.name}" in Google Drive with your current draft and company letterhead. Any manual edits made directly in Google Docs will be overwritten.`
+            : ''
+        }
+        confirmLabel="Update Google Doc"
+        busy={googleBusyAction === 'update-doc'}
+        onConfirm={() => void handleCreateOrUpdateGoogleDoc('update')}
+      />
+
+      <Modal
+        open={Boolean(editDetailsOpp)}
+        onClose={() => setEditDetailsOpp(null)}
+        title={editDetailsOpp ? `Enquiry & Briefing — ${editDetailsOpp.referenceCode}` : ''}
+        subtitle={editDetailsOpp?.title}
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={handleSaveEditDetails} className="space-y-4">
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Tender Enquiry Contact Person
+              </label>
+              <input
+                type="text"
+                maxLength={VALIDATION_LIMITS.tenderEnquiryNameMax}
+                value={editDetailsForm.enquiryContactName}
+                onChange={(e) =>
+                  setEditDetailsForm({ ...editDetailsForm, enquiryContactName: e.target.value })
+                }
+                placeholder="e.g. Ms. N. Mokoena"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Enquiry Email
+                </label>
+                <input
+                  type="email"
+                  maxLength={VALIDATION_LIMITS.emailMax}
+                  value={editDetailsForm.enquiryContactEmail}
+                  onChange={(e) =>
+                    setEditDetailsForm({ ...editDetailsForm, enquiryContactEmail: e.target.value })
+                  }
+                  placeholder="tenders@entity.gov.za"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Enquiry Phone
+                </label>
+                <input
+                  type="tel"
+                  maxLength={VALIDATION_LIMITS.phoneMax}
+                  value={editDetailsForm.enquiryContactPhone}
+                  onChange={(e) =>
+                    setEditDetailsForm({ ...editDetailsForm, enquiryContactPhone: e.target.value })
+                  }
+                  placeholder="+27 11 555 0199"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Briefing Session Required?
+                </label>
+                <select
+                  value={editDetailsForm.briefingSession ? 'yes' : 'no'}
+                  onChange={(e) =>
+                    setEditDetailsForm({
+                      ...editDetailsForm,
+                      briefingSession: e.target.value === 'yes',
+                      briefingSessionDate:
+                        e.target.value === 'yes' ? editDetailsForm.briefingSessionDate : '',
+                    })
+                  }
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  <option value="no">No</option>
+                  <option value="yes">Yes</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Briefing Session Date {editDetailsForm.briefingSession ? '*' : ''}
+                </label>
+                <input
+                  type="date"
+                  disabled={!editDetailsForm.briefingSession}
+                  required={editDetailsForm.briefingSession}
+                  value={editDetailsForm.briefingSessionDate}
+                  onChange={(e) =>
+                    setEditDetailsForm({ ...editDetailsForm, briefingSessionDate: e.target.value })
+                  }
+                  className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
+          </div>
+
+          {editDetailsError && (
+            <p className="text-xs text-red-700 dark:text-red-400">{editDetailsError}</p>
+          )}
+
+          <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setEditDetailsOpp(null)}
+              className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={editDetailsSaving}
+              className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60"
+            >
+              {editDetailsSaving ? 'Saving...' : 'Save Details'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

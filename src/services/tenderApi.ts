@@ -19,21 +19,27 @@ async function parseApiResponse<T>(resp: Response): Promise<T> {
 export async function discoverOcdsTenders(params: {
   province?: string;
   category?: string;
+  noticeType?: 'all' | 'tender' | 'rfq';
   keyword?: string;
+  tenderNumber?: string;
   dateFrom?: string;
   dateTo?: string;
   pageNumber?: number;
   pageSize?: number;
 }): Promise<{
   tenders: DiscoveredOcdsTender[];
+  counts?: { all: number; tenders: number; rfqs: number };
   totalRaw: number;
   source: string;
   fetchedAt: string;
+  warning?: string;
 }> {
   const qs = new URLSearchParams();
   if (params.province) qs.set('province', params.province);
   if (params.category) qs.set('category', params.category);
+  if (params.noticeType) qs.set('noticeType', params.noticeType);
   if (params.keyword) qs.set('keyword', params.keyword);
+  if (params.tenderNumber) qs.set('tenderNumber', params.tenderNumber);
   if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
   if (params.dateTo) qs.set('dateTo', params.dateTo);
   if (params.pageNumber) qs.set('pageNumber', String(params.pageNumber));
@@ -51,6 +57,8 @@ export async function evaluateTenderMatch(payload: {
     procuringEntity: string;
     province: string;
     category: string;
+    noticeType?: 'tender' | 'rfq';
+    procurementMethodDetails?: string;
     closingDate: string;
     estimatedValue: number;
     currency: string;
@@ -90,15 +98,19 @@ export async function evaluateTenderMatch(payload: {
   return parseApiResponse(resp);
 }
 
-export async function verifyComplianceDocumentOcr(payload: {
-  fileName: string;
-  mimeType: string;
-  base64Data: string;
-  expectedDocType: string;
-}): Promise<{ verification: TenderOcrVerificationResult }> {
+export async function verifyComplianceDocumentOcr(
+  payload: {
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
+    expectedDocType: string;
+  },
+  signal?: AbortSignal,
+): Promise<{ verification: TenderOcrVerificationResult }> {
   const resp = await authFetch('/api/tenders/verify-document', {
     method: 'POST',
     body: JSON.stringify(payload),
+    signal,
   });
   return parseApiResponse(resp);
 }
@@ -110,6 +122,7 @@ export async function generateTenderBidDraft(payload: {
     procuringEntity: string;
     province: string;
     category: string;
+    noticeType?: 'tender' | 'rfq';
     closingDate: string;
     estimatedValue: number;
     currency: string;
@@ -131,6 +144,16 @@ export async function generateTenderBidDraft(payload: {
     sarsTaxNumber?: string;
     uifReferenceNumber?: string;
     coidaNumber?: string;
+    physicalAddress?: string;
+    contactPhone?: string;
+    alertEmail?: string;
+    directorCount?: number;
+    directors?: Array<{
+      fullName: string;
+      roleTitle: string;
+      shareholdingPct: number;
+      idVerified: boolean;
+    }>;
   };
   evaluation?: Partial<TenderEvaluationResult>;
 }): Promise<{ draft: TenderDraftPackage }> {

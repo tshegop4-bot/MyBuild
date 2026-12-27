@@ -48,6 +48,7 @@ export const VALIDATION_LIMITS = {
   tenderMissingDocsMax: 600,
   tenderDraftBodyMax: 3500,
   tenderDraftPricingMax: 1500,
+  tenderEnquiryNameMax: 120,
   directorIdMax: 40,
   directorRoleMax: 64,
   websiteUrlMax: 240,
@@ -58,6 +59,9 @@ export const VALIDATION_LIMITS = {
   bpTeamRiskMax: 2000,
   bpMilestonesMax: 2000,
   milestoneNotesMax: 600,
+  expenseUnitMax: 32,
+  invoiceNumberMax: 64,
+  budgetNotesMax: 500,
 } as const;
 
 export type PlanTier = 'Starter' | 'Operations' | 'Enterprise';
@@ -333,6 +337,67 @@ export interface SubcontractorDispatch {
   updatedAt: string;
 }
 
+export type ExpenseCategory = 'material' | 'subcontractor' | 'labor' | 'equipment' | 'overhead';
+export type ExpensePaymentStatus = 'pending' | 'approved' | 'paid' | 'disputed';
+
+export const EXPENSE_CATEGORY_META: Record<
+  ExpenseCategory,
+  { label: string; shortLabel: string; colorClass: string }
+> = {
+  material: { label: 'Materials & Supplies', shortLabel: 'Materials', colorClass: 'bg-emerald-600 dark:bg-emerald-500' },
+  subcontractor: { label: 'Subcontractor Invoices', shortLabel: 'Subcontractors', colorClass: 'bg-amber-600 dark:bg-amber-500' },
+  labor: { label: 'Direct Labor', shortLabel: 'Labor', colorClass: 'bg-sky-600 dark:bg-sky-500' },
+  equipment: { label: 'Equipment & Plant', shortLabel: 'Equipment', colorClass: 'bg-indigo-600 dark:bg-indigo-500' },
+  overhead: { label: 'Site Overhead & Fees', shortLabel: 'Overhead', colorClass: 'bg-stone-500 dark:bg-stone-400' },
+};
+
+export interface ProjectExpense {
+  id: string;
+  companyId: string;
+  ownerId: string;
+  projectId: string;
+  projectName: string;
+  category: ExpenseCategory;
+  description: string;
+  vendorName: string;
+  subcontractorId: string;
+  invoiceNumber: string;
+  expenseDate: string;
+  dueDate: string;
+  quantity: number;
+  unit: string;
+  unitCost: number;
+  amount: number;
+  paymentStatus: ExpensePaymentStatus;
+  notes: string;
+  hasAttachment: boolean;
+  invoiceFileName: string;
+  invoiceFileSizeBytes: number;
+  invoiceMimeType: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectBudget {
+  id: string;
+  companyId: string;
+  ownerId: string;
+  projectId: string;
+  projectName: string;
+  materialBudget: number;
+  subcontractorBudget: number;
+  laborBudget: number;
+  equipmentBudget: number;
+  overheadBudget: number;
+  contingencyPct: number;
+  totalEstimatedBudget: number;
+  sourceEstimateId: string;
+  sourceEstimateCode: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface FieldLog {
   id: string;
   companyId: string;
@@ -432,9 +497,16 @@ export interface TenderOpportunity {
   draftPricingNotes: string;
   reminderEnabled: boolean;
   reminderLeadDays: number;
+  enquiryContactName?: string;
+  enquiryContactEmail?: string;
+  enquiryContactPhone?: string;
+  briefingSession?: boolean;
+  briefingSessionDate?: string;
   createdAt: string;
   updatedAt: string;
 }
+
+export type ProcurementNoticeType = 'tender' | 'rfq';
 
 export interface DiscoveredOcdsTender {
   ocid: string;
@@ -444,12 +516,19 @@ export interface DiscoveredOcdsTender {
   description: string;
   procuringEntity: string;
   category: string;
+  noticeType?: ProcurementNoticeType;
+  procurementMethodDetails?: string;
   province: string;
   closingDate: string;
   publishedDate: string;
   estimatedValue: number;
   currency: string;
   submissionMethod: string;
+  enquiryContactName?: string;
+  enquiryContactEmail?: string;
+  enquiryContactPhone?: string;
+  briefingSession?: boolean;
+  briefingSessionDate?: string;
   portalUrl: string;
   documents: Array<{
     id: string;
@@ -537,6 +616,68 @@ export interface BusinessPlan {
   updatedAt: string;
 }
 
+export interface BusinessPlanExtractedDirector {
+  fullName: string;
+  idNumber: string;
+  roleTitle: string;
+  shareholdingPct: number;
+  email: string;
+  phone: string;
+}
+
+export interface BusinessPlanExtractedProfile {
+  company: {
+    name: string;
+    licenseNumber: string;
+    region: string;
+    annualRevenueTarget: number;
+  };
+  statutory: {
+    cipcRegistrationNumber: string;
+    sarsTaxNumber: string;
+    taxClearancePin: string;
+    taxClearanceExpiry: string;
+    csdNumber: string;
+    csdStatus: TenderCsdStatus;
+    cidbCrsNumber: string;
+    cidbGrade: string;
+    coidaNumber: string;
+    uifReferenceNumber: string;
+    bbbeeLevel: number;
+    physicalAddress: string;
+    contactPhone: string;
+    primaryProvince: string;
+    alertEmail: string;
+    coreCapabilities: string;
+  };
+  directors: BusinessPlanExtractedDirector[];
+  businessPlan: {
+    title: string;
+    planType: BusinessPlanType;
+    planningHorizon: BusinessPlanHorizon;
+    targetYear: string;
+    executiveSummary: string;
+    companyOverview: string;
+    marketAnalysis: string;
+    servicesAndCompetitiveEdge: string;
+    salesAndTenderStrategy: string;
+    operationsAndDelivery: string;
+    teamAndGovernance: string;
+    riskAndCompliancePlan: string;
+    year1Revenue: number;
+    year2Revenue: number;
+    year3Revenue: number;
+    grossMarginPct: number;
+    monthlyFixedOverhead: number;
+    startupOrCapexBudget: number;
+    fundingRequired: number;
+    workingCapitalMonths: number;
+    milestonesText: string;
+  };
+  extractionNotes: string;
+  detectedFieldsCount: number;
+}
+
 export type WorkspaceSection =
   | 'overview'
   | 'company-profile'
@@ -545,6 +686,7 @@ export type WorkspaceSection =
   | 'projects'
   | 'milestones'
   | 'estimates'
+  | 'expenses'
   | 'business-plan'
   | 'subcontractors'
   | 'field-logs'
@@ -626,6 +768,15 @@ export const MANDATORY_COMPLIANCE_DOCS: MandatoryComplianceRequirement[] = [
     description: 'SARS Tax Compliance Status (TCS) PIN letter and Income Tax/VAT verification.',
     uploadDocType: 'SARS Tax Compliance / PIN',
     acceptedDocTypes: ['SARS Tax Compliance / PIN', 'Tax Clearance PIN'],
+  },
+  {
+    key: 'bbbee',
+    label: 'B-BBEE Certificate / Sworn Affidavit',
+    shortLabel: 'B-BBEE Certificate',
+    issuer: 'SANAS Agency / CIPC / Commissioner of Oaths',
+    description: 'Valid B-BBEE verification certificate or EME/QSE sworn affidavit for 80/20 & 90/10 preference scoring.',
+    uploadDocType: 'B-BBEE Certificate',
+    acceptedDocTypes: ['B-BBEE Certificate'],
   },
 ];
 

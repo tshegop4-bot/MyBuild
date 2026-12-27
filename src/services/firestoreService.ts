@@ -25,12 +25,15 @@ import {
   CompanyDirector,
   ConstructionProject,
   EstimateBid,
+  ExpensePaymentStatus,
   FieldLog,
   LeadDeal,
   MILESTONE_PHASE_META,
   MilestonePhase,
   MilestoneStatus,
   PlanTier,
+  ProjectBudget,
+  ProjectExpense,
   ProjectMilestone,
   sanitizeId,
   Subcontractor,
@@ -44,6 +47,7 @@ import {
   VALIDATION_LIMITS,
 } from '../types/crm';
 import { normalizeCompanyTheme } from '../lib/companyTheme';
+import { clampUtf8, resolveComplianceMimeType } from '../lib/documentUtils';
 
 export const COVER_COMMERCIAL = '/src/assets/images/project_commercial_complex_1797249779326.jpg';
 export const COVER_INDUSTRIAL = '/src/assets/images/project_industrial_hub_1797249778775.jpg';
@@ -412,6 +416,8 @@ export interface WorkspaceDataset {
   companyDirectors: CompanyDirector[];
   businessPlans: BusinessPlan[];
   projectMilestones: ProjectMilestone[];
+  projectExpenses: ProjectExpense[];
+  projectBudgets: ProjectBudget[];
 }
 
 async function listSubcollection<T>(
@@ -458,6 +464,8 @@ export async function loadWorkspaceDataset(companyId: string): Promise<Workspace
       companyDirectors,
       businessPlans,
       projectMilestones,
+      projectExpenses,
+      projectBudgets,
     ] = await Promise.all([
       listSubcollection<ClientAccount>(cid, uid, 'clients', 100),
       listSubcollection<LeadDeal>(cid, uid, 'leads', 100),
@@ -473,6 +481,8 @@ export async function loadWorkspaceDataset(companyId: string): Promise<Workspace
       listSubcollection<CompanyDirector>(cid, uid, 'companyDirectors', 50),
       listSubcollection<BusinessPlan>(cid, uid, 'businessPlans', 30),
       listSubcollection<ProjectMilestone>(cid, uid, 'projectMilestones', 250),
+      listSubcollection<ProjectExpense>(cid, uid, 'projectExpenses', 300),
+      listSubcollection<ProjectBudget>(cid, uid, 'projectBudgets', 100),
     ]);
 
     const dataset: WorkspaceDataset = {
@@ -490,6 +500,8 @@ export async function loadWorkspaceDataset(companyId: string): Promise<Workspace
       companyDirectors,
       businessPlans,
       projectMilestones,
+      projectExpenses,
+      projectBudgets,
     };
 
     try {
@@ -1433,7 +1445,7 @@ export async function saveTenderProfile(
     const existingRow = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
 
     const pickStr = (incoming: string | undefined, fallbackKey: string, max: number, def = '') =>
-      clampStr(
+      clampUtf8(
         incoming !== undefined
           ? incoming
           : typeof existingRow?.[fallbackKey] === 'string'
@@ -1512,17 +1524,17 @@ export async function saveCompanyDirector(
   const cid = sanitizeId(companyId);
   const id = existingId ? sanitizeId(existingId) : makeDocId('dir');
   const path = `companies/${cid}/companyDirectors/${id}`;
-  const fullName = clampStr(data.fullName || '', VALIDATION_LIMITS.displayNameMax);
+  const fullName = clampUtf8(data.fullName || '', VALIDATION_LIMITS.displayNameMax);
   if (fullName.length < 2) {
     throw new Error('Director full name must be at least 2 characters.');
   }
   const payload = {
     fullName,
-    idNumber: clampStr(data.idNumber || '', VALIDATION_LIMITS.directorIdMax),
-    roleTitle: clampStr(data.roleTitle || 'Director', VALIDATION_LIMITS.directorRoleMax),
+    idNumber: clampUtf8(data.idNumber || '', VALIDATION_LIMITS.directorIdMax),
+    roleTitle: clampUtf8(data.roleTitle || 'Director', VALIDATION_LIMITS.directorRoleMax),
     shareholdingPct: Math.min(100, Math.max(0, Number(data.shareholdingPct) || 0)),
-    email: clampStr(data.email || '', VALIDATION_LIMITS.emailMax),
-    phone: clampStr(data.phone || '', VALIDATION_LIMITS.phoneMax),
+    email: clampUtf8(data.email || '', VALIDATION_LIMITS.emailMax),
+    phone: clampUtf8(data.phone || '', VALIDATION_LIMITS.phoneMax),
     idVerified: Boolean(data.idVerified),
   };
   try {
@@ -1554,20 +1566,25 @@ export async function saveTenderVaultDoc(
   const cid = sanitizeId(companyId);
   const id = makeDocId('tdoc');
   const path = `companies/${cid}/tenderDocs/${id}`;
+  const safeFileName = clampUtf8(data.fileName, VALIDATION_LIMITS.fileNameMax) || 'compliance-document.pdf';
+  const safeMimeType = clampUtf8(
+    resolveComplianceMimeType(safeFileName, data.mimeType),
+    VALIDATION_LIMITS.mimeTypeMax,
+  );
   try {
     await setDoc(doc(db, 'companies', cid, 'tenderDocs', id), {
       id,
       companyId: cid,
       ownerId: uid,
       docType: data.docType,
-      fileName: clampStr(data.fileName, VALIDATION_LIMITS.fileNameMax),
+      fileName: safeFileName,
       fileSizeBytes: Math.max(0, Math.round(Number(data.fileSizeBytes) || 0)),
-      mimeType: clampStr(data.mimeType || 'application/pdf', VALIDATION_LIMITS.mimeTypeMax),
-      registrationOrPin: clampStr(data.registrationOrPin, VALIDATION_LIMITS.licenseMax),
-      issuer: clampStr(data.issuer, VALIDATION_LIMITS.tenderIssuerMax),
-      expirationDate: clampStr(data.expirationDate, VALIDATION_LIMITS.dateMax),
+      mimeType: safeMimeType,
+      registrationOrPin: clampUtf8(data.registrationOrPin, VALIDATION_LIMITS.licenseMax),
+      issuer: clampUtf8(data.issuer || 'Issuing Authority', VALIDATION_LIMITS.tenderIssuerMax),
+      expirationDate: clampUtf8(data.expirationDate, VALIDATION_LIMITS.dateMax),
       status: data.status,
-      ocrNotes: clampStr(data.ocrNotes, VALIDATION_LIMITS.tenderOcrNotesMax),
+      ocrNotes: clampUtf8(data.ocrNotes, VALIDATION_LIMITS.tenderOcrNotesMax),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -1589,9 +1606,9 @@ export async function updateTenderVaultDoc(
   try {
     await updateDoc(doc(db, 'companies', cid, 'tenderDocs', id), {
       status: updates.status,
-      expirationDate: clampStr(updates.expirationDate, VALIDATION_LIMITS.dateMax),
-      registrationOrPin: clampStr(updates.registrationOrPin, VALIDATION_LIMITS.licenseMax),
-      ocrNotes: clampStr(updates.ocrNotes, VALIDATION_LIMITS.tenderOcrNotesMax),
+      expirationDate: clampUtf8(updates.expirationDate, VALIDATION_LIMITS.dateMax),
+      registrationOrPin: clampUtf8(updates.registrationOrPin, VALIDATION_LIMITS.licenseMax),
+      ocrNotes: clampUtf8(updates.ocrNotes, VALIDATION_LIMITS.tenderOcrNotesMax),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1620,11 +1637,18 @@ export async function saveTenderOpportunity(
     ),
     rationaleSummary: clampStr(data.rationaleSummary, VALIDATION_LIMITS.tenderRationaleMax),
     missingDocsSummary: clampStr(data.missingDocsSummary, VALIDATION_LIMITS.tenderMissingDocsMax),
-    draftCoverLetter: clampStr(data.draftCoverLetter, VALIDATION_LIMITS.tenderDraftBodyMax),
-    draftMethodology: clampStr(data.draftMethodology, VALIDATION_LIMITS.tenderDraftBodyMax),
-    draftPricingNotes: clampStr(data.draftPricingNotes, VALIDATION_LIMITS.tenderDraftPricingMax),
+    draftCoverLetter: clampUtf8(data.draftCoverLetter, VALIDATION_LIMITS.tenderDraftBodyMax),
+    draftMethodology: clampUtf8(data.draftMethodology, VALIDATION_LIMITS.tenderDraftBodyMax),
+    draftPricingNotes: clampUtf8(data.draftPricingNotes, VALIDATION_LIMITS.tenderDraftPricingMax),
     reminderEnabled: Boolean(data.reminderEnabled),
     reminderLeadDays: Math.min(30, Math.max(1, Math.round(Number(data.reminderLeadDays) || 7))),
+    enquiryContactName: clampUtf8(data.enquiryContactName || '', VALIDATION_LIMITS.tenderEnquiryNameMax),
+    enquiryContactEmail: clampUtf8(data.enquiryContactEmail || '', VALIDATION_LIMITS.emailMax),
+    enquiryContactPhone: clampUtf8(data.enquiryContactPhone || '', VALIDATION_LIMITS.phoneMax),
+    briefingSession: Boolean(data.briefingSession),
+    briefingSessionDate: data.briefingSession
+      ? clampUtf8(data.briefingSessionDate || '', VALIDATION_LIMITS.dateMax)
+      : '',
   };
 
   try {
@@ -1691,6 +1715,37 @@ export async function updateTenderWorkflowAndReminder(
   }
 }
 
+export async function updateTenderEnquiryAndBriefing(
+  companyId: string,
+  tenderId: string,
+  details: {
+    enquiryContactName: string;
+    enquiryContactEmail: string;
+    enquiryContactPhone: string;
+    briefingSession: boolean;
+    briefingSessionDate: string;
+  },
+): Promise<void> {
+  requireCurrentUser();
+  const cid = sanitizeId(companyId);
+  const id = sanitizeId(tenderId);
+  const path = `companies/${cid}/tenderOpportunities/${id}`;
+  try {
+    await updateDoc(doc(db, 'companies', cid, 'tenderOpportunities', id), {
+      enquiryContactName: clampUtf8(details.enquiryContactName || '', VALIDATION_LIMITS.tenderEnquiryNameMax),
+      enquiryContactEmail: clampUtf8(details.enquiryContactEmail || '', VALIDATION_LIMITS.emailMax),
+      enquiryContactPhone: clampUtf8(details.enquiryContactPhone || '', VALIDATION_LIMITS.phoneMax),
+      briefingSession: Boolean(details.briefingSession),
+      briefingSessionDate: details.briefingSession
+        ? clampUtf8(details.briefingSessionDate || '', VALIDATION_LIMITS.dateMax)
+        : '',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function saveBusinessPlan(
   companyId: string,
   data: Omit<BusinessPlan, 'id' | 'companyId' | 'ownerId' | 'createdAt' | 'updatedAt'>,
@@ -1709,9 +1764,9 @@ export async function saveBusinessPlan(
     return max !== undefined ? Math.min(max, low) : low;
   };
 
-  const title = clampStr(data.title || 'Strategic Business Plan', VALIDATION_LIMITS.titleMax);
+  const title = clampUtf8(data.title || 'Strategic Business Plan', VALIDATION_LIMITS.titleMax);
   const safeTitle = title.length >= 2 ? title : 'Strategic Business Plan';
-  const targetYear = clampStr(
+  const targetYear = clampUtf8(
     data.targetYear || String(new Date().getFullYear()),
     VALIDATION_LIMITS.bpTargetYearMax,
   );
@@ -1723,23 +1778,23 @@ export async function saveBusinessPlan(
     status: data.status,
     planningHorizon: data.planningHorizon,
     targetYear: safeYear,
-    executiveSummary: clampStr(data.executiveSummary, VALIDATION_LIMITS.bpNarrativeMax),
-    companyOverview: clampStr(data.companyOverview, VALIDATION_LIMITS.bpNarrativeMax),
-    marketAnalysis: clampStr(data.marketAnalysis, VALIDATION_LIMITS.bpNarrativeMax),
-    servicesAndCompetitiveEdge: clampStr(
+    executiveSummary: clampUtf8(data.executiveSummary, VALIDATION_LIMITS.bpNarrativeMax),
+    companyOverview: clampUtf8(data.companyOverview, VALIDATION_LIMITS.bpNarrativeMax),
+    marketAnalysis: clampUtf8(data.marketAnalysis, VALIDATION_LIMITS.bpNarrativeMax),
+    servicesAndCompetitiveEdge: clampUtf8(
       data.servicesAndCompetitiveEdge,
       VALIDATION_LIMITS.bpNarrativeMax,
     ),
-    salesAndTenderStrategy: clampStr(
+    salesAndTenderStrategy: clampUtf8(
       data.salesAndTenderStrategy,
       VALIDATION_LIMITS.bpNarrativeMax,
     ),
-    operationsAndDelivery: clampStr(
+    operationsAndDelivery: clampUtf8(
       data.operationsAndDelivery,
       VALIDATION_LIMITS.bpNarrativeMax,
     ),
-    teamAndGovernance: clampStr(data.teamAndGovernance, VALIDATION_LIMITS.bpTeamRiskMax),
-    riskAndCompliancePlan: clampStr(data.riskAndCompliancePlan, VALIDATION_LIMITS.bpTeamRiskMax),
+    teamAndGovernance: clampUtf8(data.teamAndGovernance, VALIDATION_LIMITS.bpTeamRiskMax),
+    riskAndCompliancePlan: clampUtf8(data.riskAndCompliancePlan, VALIDATION_LIMITS.bpTeamRiskMax),
     year1Revenue: clampNum(data.year1Revenue, 0),
     year2Revenue: clampNum(data.year2Revenue, 0),
     year3Revenue: clampNum(data.year3Revenue, 0),
@@ -1748,7 +1803,7 @@ export async function saveBusinessPlan(
     startupOrCapexBudget: clampNum(data.startupOrCapexBudget, 0),
     fundingRequired: clampNum(data.fundingRequired, 0),
     workingCapitalMonths: clampNum(data.workingCapitalMonths, 0, 36),
-    milestonesText: clampStr(data.milestonesText, VALIDATION_LIMITS.bpMilestonesMax),
+    milestonesText: clampUtf8(data.milestonesText, VALIDATION_LIMITS.bpMilestonesMax),
   };
 
   try {
@@ -1768,5 +1823,180 @@ export async function saveBusinessPlan(
     return id;
   } catch (error) {
     handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function syncProjectSpentToDate(
+  companyId: string,
+  projectId: string,
+  actualSpendTotal: number,
+): Promise<void> {
+  requireCurrentUser();
+  const cid = sanitizeId(companyId);
+  const pid = sanitizeId(projectId);
+  const path = `companies/${cid}/projects/${pid}`;
+  try {
+    await updateDoc(doc(db, 'companies', cid, 'projects', pid), {
+      spentToDate: Math.max(0, Math.round(Number(actualSpendTotal) || 0)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveProjectExpense(
+  companyId: string,
+  data: Omit<ProjectExpense, 'id' | 'companyId' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string,
+): Promise<string> {
+  const user = requireCurrentUser();
+  const uid = sanitizeId(user.uid);
+  const cid = sanitizeId(companyId);
+  const id = existingId ? sanitizeId(existingId) : makeDocId('exp');
+  const projectId = sanitizeId(data.projectId);
+  const path = `companies/${cid}/projectExpenses/${id}`;
+
+  const clampNonNeg = (val: unknown) => {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+  };
+
+  const description = clampStr(data.description || '', VALIDATION_LIMITS.titleMax);
+  const safeDescription = description.length >= 2 ? description : 'Site Expense';
+  const vendorName = clampStr(data.vendorName || '', VALIDATION_LIMITS.orgNameMax);
+  const safeVendorName = vendorName.length >= 1 ? vendorName : 'Supplier';
+  const projectName = clampStr(data.projectName || 'Project', VALIDATION_LIMITS.titleMax);
+  const safeProjectName = projectName.length >= 2 ? projectName : 'Project';
+  const subId = data.subcontractorId ? sanitizeId(data.subcontractorId) : '';
+
+  const quantity = clampNonNeg(data.quantity);
+  const unitCost = clampNonNeg(data.unitCost);
+  const amount = clampNonNeg(data.amount);
+
+  const mutableFields = {
+    projectName: safeProjectName,
+    category: data.category,
+    description: safeDescription,
+    vendorName: safeVendorName,
+    subcontractorId: subId,
+    invoiceNumber: clampStr(data.invoiceNumber || '', VALIDATION_LIMITS.invoiceNumberMax),
+    expenseDate: clampStr(data.expenseDate || '', VALIDATION_LIMITS.dateMax),
+    dueDate: clampStr(data.dueDate || '', VALIDATION_LIMITS.dateMax),
+    quantity,
+    unit: clampStr(data.unit || '', VALIDATION_LIMITS.expenseUnitMax),
+    unitCost,
+    amount,
+    paymentStatus: data.paymentStatus,
+    notes: clampStr(data.notes || '', VALIDATION_LIMITS.milestoneNotesMax),
+    hasAttachment: Boolean(data.hasAttachment),
+    invoiceFileName: clampStr(data.invoiceFileName || '', VALIDATION_LIMITS.fileNameMax),
+    invoiceFileSizeBytes: Math.max(0, Math.round(Number(data.invoiceFileSizeBytes) || 0)),
+    invoiceMimeType: clampStr(data.invoiceMimeType || '', VALIDATION_LIMITS.mimeTypeMax),
+  };
+
+  try {
+    const ref = doc(db, 'companies', cid, 'projectExpenses', id);
+    if (existingId) {
+      await updateDoc(ref, { ...mutableFields, updatedAt: serverTimestamp() });
+    } else {
+      await setDoc(ref, {
+        id,
+        companyId: cid,
+        ownerId: uid,
+        projectId,
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function updateProjectExpensePaymentStatus(
+  companyId: string,
+  expenseId: string,
+  paymentStatus: ExpensePaymentStatus,
+): Promise<void> {
+  requireCurrentUser();
+  const cid = sanitizeId(companyId);
+  const id = sanitizeId(expenseId);
+  const path = `companies/${cid}/projectExpenses/${id}`;
+  try {
+    await updateDoc(doc(db, 'companies', cid, 'projectExpenses', id), {
+      paymentStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveProjectBudget(
+  companyId: string,
+  data: Omit<ProjectBudget, 'id' | 'companyId' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+): Promise<string> {
+  const user = requireCurrentUser();
+  const uid = sanitizeId(user.uid);
+  const cid = sanitizeId(companyId);
+  const projectId = sanitizeId(data.projectId);
+  const id = projectId;
+  const path = `companies/${cid}/projectBudgets/${id}`;
+
+  const clampNonNeg = (val: unknown) => {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+  };
+
+  const materialBudget = clampNonNeg(data.materialBudget);
+  const subcontractorBudget = clampNonNeg(data.subcontractorBudget);
+  const laborBudget = clampNonNeg(data.laborBudget);
+  const equipmentBudget = clampNonNeg(data.equipmentBudget);
+  const overheadBudget = clampNonNeg(data.overheadBudget);
+  const contingencyPct = Math.min(50, Math.max(0, Number(data.contingencyPct) || 0));
+  const subtotal =
+    materialBudget + subcontractorBudget + laborBudget + equipmentBudget + overheadBudget;
+  const totalEstimatedBudget = Math.round(subtotal * (1 + contingencyPct / 100));
+
+  const projectName = clampStr(data.projectName || 'Project', VALIDATION_LIMITS.titleMax);
+  const safeProjectName = projectName.length >= 2 ? projectName : 'Project';
+  const sourceEstimateId = data.sourceEstimateId ? sanitizeId(data.sourceEstimateId) : '';
+
+  const mutableFields = {
+    projectName: safeProjectName,
+    materialBudget,
+    subcontractorBudget,
+    laborBudget,
+    equipmentBudget,
+    overheadBudget,
+    contingencyPct,
+    totalEstimatedBudget,
+    sourceEstimateId,
+    sourceEstimateCode: clampStr(data.sourceEstimateCode || '', VALIDATION_LIMITS.codeMax),
+    notes: clampStr(data.notes || '', VALIDATION_LIMITS.budgetNotesMax),
+  };
+
+  try {
+    const ref = doc(db, 'companies', cid, 'projectBudgets', id);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, { ...mutableFields, updatedAt: serverTimestamp() });
+    } else {
+      await setDoc(ref, {
+        id,
+        companyId: cid,
+        ownerId: uid,
+        projectId,
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

@@ -29,8 +29,20 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 
+function isDailyQuotaExhausted(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes('perday') ||
+    msg.includes('per_day') ||
+    msg.includes('requests per day') ||
+    msg.includes('generaterequestsperday')
+  );
+}
+
 function isTransientError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
+  if (isDailyQuotaExhausted(err)) return false;
   const msg = err.message.toLowerCase();
   return (
     msg.includes('429') ||
@@ -59,6 +71,48 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3, baseDelayMs =
       }
       const jitter = Math.floor(Math.random() * 150);
       await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** (attempt - 1) + jitter));
+    }
+  }
+  throw lastErr;
+}
+
+const DEFAULT_TEXT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-helium',
+] as const;
+
+async function generateContentWithFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+    config?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'];
+    models?: readonly string[];
+    label?: string;
+  },
+) {
+  const models = params.models || DEFAULT_TEXT_MODELS;
+  let lastErr: unknown;
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    try {
+      return await withRetry(
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: params.contents,
+            config: params.config,
+          }),
+        isDailyQuotaExhausted(lastErr) ? 1 : 2,
+      );
+    } catch (err) {
+      lastErr = err;
+      if (i < models.length - 1) {
+        const reason = err instanceof Error ? err.message.slice(0, 140) : String(err);
+        console.warn(
+          `[${params.label || 'AI'}] Model ${model} failed, trying ${models[i + 1]}: ${reason}`,
+        );
+      }
     }
   }
   throw lastErr;
@@ -99,8 +153,11 @@ function sendApiError(res: express.Response, err: unknown, fallbackMessage: stri
     return;
   }
   if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+    const dailyExceeded = isDailyQuotaExhausted(err);
     res.status(429).json({
-      error: 'AI service is temporarily rate-limited. Please wait a moment and retry.',
+      error: dailyExceeded
+        ? 'Daily AI free-tier request quota has been reached for today. Please retry after quota resets or check your billing plan.'
+        : 'AI service is temporarily rate-limited. Please wait a moment and retry.',
     });
     return;
   }
@@ -145,6 +202,8 @@ interface OcdsReleaseRaw {
     status?: string;
     mainProcurementCategory?: string;
     additionalProcurementCategories?: string[];
+    procurementMethod?: string;
+    procurementMethodDetails?: string;
     value?: { amount?: number; currency?: string };
     tenderPeriod?: { startDate?: string; endDate?: string };
     procuringEntity?: { id?: string; name?: string };
@@ -153,6 +212,48 @@ interface OcdsReleaseRaw {
     documents?: OcdsDocumentRaw[];
   };
   buyer?: { name?: string };
+}
+
+function classifyNoticeType(params: {
+  procurementMethod?: string;
+  procurementMethodDetails?: string;
+  title?: string;
+  description?: string;
+  documentTitles?: string[];
+}): 'rfq' | 'tender' {
+  const methodDetails = (params.procurementMethodDetails || '').trim().toLowerCase();
+  const method = (params.procurementMethod || '').trim().toLowerCase();
+
+  if (/\brequest\s+for\s+quot(?:e|ation)s?\b|\brfq\b|\bquot(?:e|ation)s?\b/.test(methodDetails)) {
+    return 'rfq';
+  }
+  if (
+    /\brequest\s+for\s+bid\b|\bopen[- ]?tender\b|\brequest\s+for\s+proposal\b|\brfp\b|\brfb\b|\bcompetitive\s+bidding\b/.test(
+      methodDetails,
+    )
+  ) {
+    return 'tender';
+  }
+  if (method === 'limited' || method === 'direct') {
+    const checkText = [params.title || '', ...(params.documentTitles || [])].join(' ');
+    if (/\brfq\b|quot(?:e|ation)/i.test(checkText)) return 'rfq';
+  }
+
+  const primaryText = [params.title || '', ...(params.documentTitles || [])].join(' ');
+  if (
+    /\brfq\b|\brequest\s+for\s+quot(?:e|ation)s?\b|\brq[-_\s/]*\d{2,}|req\d{4,}|\bquotations?\b/i.test(
+      primaryText,
+    )
+  ) {
+    return 'rfq';
+  }
+
+  const desc = params.description || '';
+  if (/\brfq\b|\brequest\s+for\s+quot(?:e|ation)s?\b|\brq[-_\s/]*\d{2,}|req\d{4,}/i.test(desc)) {
+    return 'rfq';
+  }
+
+  return 'tender';
 }
 
 const SA_PROVINCES = [
@@ -397,8 +498,15 @@ function mapFontHintToPairing(rawFonts: string): {
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '8mb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+  app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'build-and-bloom-tender-api' });
@@ -587,12 +695,20 @@ async function startServer() {
   // 1. Live OCDS Tender Discovery (National Treasury South Africa)
   app.get('/api/tenders/discover', requireAuth, async (req, res) => {
     const keyword = sanitizeShortStr(req.query.keyword, 100).toLowerCase();
+    const rawTenderNumber = sanitizeShortStr(req.query.tenderNumber, 80);
+    const tenderNumberLower = rawTenderNumber.toLowerCase();
+    const normalizeRef = (val: string) => val.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const tenderNumberNorm = normalizeRef(rawTenderNumber);
+    const keywordNorm = normalizeRef(keyword);
     const provinceFilter = sanitizeShortStr(req.query.province, 40);
     const categoryFilter = sanitizeShortStr(req.query.category, 40).toLowerCase();
+    const noticeTypeRaw = sanitizeShortStr(req.query.noticeType, 16).toLowerCase();
+    const noticeTypeFilter: 'all' | 'tender' | 'rfq' =
+      noticeTypeRaw === 'rfq' || noticeTypeRaw === 'tender' ? noticeTypeRaw : 'all';
     const dateFrom = sanitizeShortStr(req.query.dateFrom, 10) || isoDateOffset(-45);
     const dateTo = sanitizeShortStr(req.query.dateTo, 10) || isoDateOffset(0);
     const pageNumber = Math.max(1, Math.min(20, Number(req.query.pageNumber) || 1));
-    const pageSize = Math.max(5, Math.min(50, Number(req.query.pageSize) || 35));
+    const pageSize = Math.max(5, Math.min(60, Number(req.query.pageSize) || 40));
 
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
       res.status(400).json({ error: 'Invalid dateFrom/dateTo format. Use YYYY-MM-DD.' });
@@ -602,7 +718,30 @@ async function startServer() {
     const CHUNK_SIZE = 10;
     const startOffset = (pageNumber - 1) * pageSize;
     const startChunkPage = Math.floor(startOffset / CHUNK_SIZE) + 1;
-    const chunkCount = Math.min(6, Math.ceil(pageSize / CHUNK_SIZE));
+    const baseChunkCount = Math.min(6, Math.ceil(pageSize / CHUNK_SIZE));
+
+    const fetchDirectOcdsRelease = async (candidateOcid: string): Promise<OcdsReleaseRaw | null> => {
+      try {
+        const resp = await fetch(
+          `https://ocds-api.etenders.gov.za/api/OCDSReleases/release/${encodeURIComponent(candidateOcid)}`,
+          {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+          },
+        );
+        if (!resp.ok) return null;
+        const json = (await resp.json()) as { releases?: OcdsReleaseRaw[]; ocid?: string; tender?: OcdsReleaseRaw['tender'] };
+        if (Array.isArray(json.releases) && json.releases.length > 0) {
+          return json.releases[0];
+        }
+        if (json && json.tender && json.ocid) {
+          return json as OcdsReleaseRaw;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
 
     const fetchOcdsChunk = async (
       pg: number,
@@ -628,137 +767,206 @@ async function startServer() {
       };
     };
 
-    try {
-      const chunkPages = Array.from({ length: chunkCount }, (_, i) => startChunkPage + i);
-      const settled = await Promise.allSettled(
-        chunkPages.map(async (chunkPage) => {
-          try {
-            return await fetchOcdsChunk(chunkPage, CHUNK_SIZE);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : '';
-            if (!msg.includes('HTTP 500')) {
-              throw err;
-            }
-            // National Treasury IIS returns HTTP 500 when a page includes a malformed record.
-            // Split the failing 10-item page into two 5-item sub-pages to salvage healthy tenders.
-            const subPages = [(chunkPage - 1) * 2 + 1, (chunkPage - 1) * 2 + 2];
-            const subSettled = await Promise.allSettled(
-              subPages.map((sp) => fetchOcdsChunk(sp, 5)),
-            );
-            const recovered: OcdsReleaseRaw[] = [];
-            let pubDate: string | undefined;
-            for (const sub of subSettled) {
-              if (sub.status === 'fulfilled') {
-                recovered.push(...sub.value.releases);
-                if (sub.value.publishedDate) pubDate = sub.value.publishedDate;
-              }
-            }
-            if (recovered.length > 0) {
-              return { releases: recovered, publishedDate: pubDate };
-            }
-            throw err;
+    const fetchChunkWithSplitRetry = async (chunkPage: number) => {
+      try {
+        return await fetchOcdsChunk(chunkPage, CHUNK_SIZE);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.includes('HTTP 500')) {
+          throw err;
+        }
+        // National Treasury IIS returns HTTP 500 when a page includes a malformed record.
+        // Split the failing 10-item page into two 5-item sub-pages to salvage healthy tenders.
+        const subPages = [(chunkPage - 1) * 2 + 1, (chunkPage - 1) * 2 + 2];
+        const subSettled = await Promise.allSettled(
+          subPages.map((sp) => fetchOcdsChunk(sp, 5)),
+        );
+        const recovered: OcdsReleaseRaw[] = [];
+        let pubDate: string | undefined;
+        for (const sub of subSettled) {
+          if (sub.status === 'fulfilled') {
+            recovered.push(...sub.value.releases);
+            if (sub.value.publishedDate) pubDate = sub.value.publishedDate;
           }
-        }),
-      );
+        }
+        if (recovered.length > 0) {
+          return { releases: recovered, publishedDate: pubDate };
+        }
+        throw err;
+      }
+    };
 
+    const normalizeRelease = (r: OcdsReleaseRaw) => {
+      const t = r.tender!;
+      const entityName = t.procuringEntity?.name || r.buyer?.name || 'Public Sector Entity';
+      const description = (t.description || '').trim();
+      const title = (t.title || t.id || r.ocid || 'Untitled Tender').trim();
+      const combined = `${title} ${description} ${entityName} ${t.submissionMethodDetails || ''}`;
+      const province = inferProvince(combined);
+      const closingDate = (t.tenderPeriod?.endDate || '').slice(0, 10);
+      const pubDate = (t.tenderPeriod?.startDate || r.date || '').slice(0, 10);
+
+      const rawDocs = t.documents || [];
+      const docs = rawDocs
+        .filter((d) => d.url && d.url.startsWith('https://'))
+        .slice(0, 6)
+        .map((d) => ({
+          id: d.id || '',
+          title: d.title || 'Procurement Document',
+          url: d.url!,
+          format: d.format || 'pdf',
+        }));
+
+      const procurementMethodDetails = (t.procurementMethodDetails || '').trim();
+      const noticeType = classifyNoticeType({
+        procurementMethod: t.procurementMethod,
+        procurementMethodDetails,
+        title,
+        description,
+        documentTitles: rawDocs.map((d) => d.title || ''),
+      });
+      const category = (t.mainProcurementCategory || '').trim().toLowerCase() || 'unspecified';
+
+      return {
+        ocid: r.ocid || `ocds_${t.id || Date.now()}`,
+        tenderId: t.id || r.ocid || '',
+        referenceCode: title.slice(0, 64),
+        title: description ? description.slice(0, 160) : title.slice(0, 160),
+        description: description || title,
+        procuringEntity: entityName.slice(0, 140),
+        category,
+        noticeType,
+        procurementMethodDetails: procurementMethodDetails || undefined,
+        province,
+        closingDate,
+        publishedDate: pubDate,
+        estimatedValue: Number(t.value?.amount || 0),
+        currency: t.value?.currency || 'ZAR',
+        submissionMethod:
+          (t.submissionMethod || []).join(', ') ||
+          t.submissionMethodDetails ||
+          'Official eTenders Portal / Bid Box',
+        portalUrl: 'https://www.etenders.gov.za/',
+        documents: docs,
+      };
+    };
+
+    const matchesFilters = (item: ReturnType<typeof normalizeRelease>) => {
+      if (tenderNumberLower) {
+        const refHay = `${item.referenceCode} ${item.tenderId} ${item.ocid} ${item.title} ${item.description}`.toLowerCase();
+        const refNormHay = normalizeRef(`${item.referenceCode} ${item.tenderId} ${item.ocid}`);
+        const exactSub = refHay.includes(tenderNumberLower);
+        const normMatch = tenderNumberNorm.length >= 2 && refNormHay.includes(tenderNumberNorm);
+        if (!exactSub && !normMatch) return false;
+      }
+      if (provinceFilter && provinceFilter !== 'all' && item.province !== provinceFilter) {
+        return false;
+      }
+      if (categoryFilter && categoryFilter !== 'all') {
+        if (categoryFilter === 'construction') {
+          const hay = `${item.title} ${item.description} ${item.category} ${item.procurementMethodDetails || ''}`.toLowerCase();
+          const isConstruction =
+            item.category.includes('works') ||
+            /construct|build|civil|cidb|road|roof|renovat|fenc|electri|plumb|water|structur|facilit|mainten|repair|retrofit|hvac|paint|floor|paving|streetlight|sewer|drain/.test(
+              hay,
+            );
+          if (!isConstruction) return false;
+        } else if (!item.category.includes(categoryFilter)) {
+          return false;
+        }
+      }
+      if (keyword) {
+        const hay = `${item.referenceCode} ${item.tenderId} ${item.ocid} ${item.title} ${item.description} ${item.procuringEntity} ${item.noticeType} ${item.procurementMethodDetails || ''}`.toLowerCase();
+        const normHay = normalizeRef(`${item.referenceCode} ${item.tenderId} ${item.ocid}`);
+        if (!hay.includes(keyword) && !(keywordNorm.length >= 3 && normHay.includes(keywordNorm))) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    try {
       const seenOcids = new Set<string>();
       const releases: OcdsReleaseRaw[] = [];
       let publishedDate: string | undefined;
       let skippedChunks = 0;
+      let firstErrorReason = 'HTTP 500';
+      let directHit = false;
 
-      for (const result of settled) {
-        if (result.status === 'fulfilled') {
-          if (result.value.publishedDate) {
-            publishedDate = result.value.publishedDate;
+      // 1. Direct OCDS release lookup when user searches by OCID or numeric eTenders ID
+      if (tenderNumberLower) {
+        const candidates: string[] = [];
+        if (/^ocds-[a-z0-9_-]+$/i.test(rawTenderNumber)) {
+          candidates.push(rawTenderNumber);
+        } else if (/^\d{4,10}$/.test(rawTenderNumber)) {
+          candidates.push(`ocds-9t57fa-${rawTenderNumber}`);
+        }
+        for (const cand of candidates) {
+          const rel = await fetchDirectOcdsRelease(cand);
+          if (rel && rel.tender) {
+            const key = rel.ocid || `${rel.tender.id || ''}`;
+            if (key && !seenOcids.has(key)) {
+              seenOcids.add(key);
+              releases.push(rel);
+              directHit = true;
+            }
           }
-          for (const rel of result.value.releases) {
-            const key = rel.ocid || `${rel.tender?.id || ''}_${rel.date || ''}`;
-            if (key && seenOcids.has(key)) continue;
-            if (key) seenOcids.add(key);
-            releases.push(rel);
+        }
+      }
+
+      // 2. Fetch batch releases (scan deeper when searching by tender number and no direct hit yet)
+      if (!directHit) {
+        const runWave = async (chunkPages: number[]) => {
+          const settled = await Promise.allSettled(
+            chunkPages.map((pg) => fetchChunkWithSplitRetry(pg)),
+          );
+          for (const result of settled) {
+            if (result.status === 'fulfilled') {
+              if (result.value.publishedDate) {
+                publishedDate = result.value.publishedDate;
+              }
+              for (const rel of result.value.releases) {
+                const key = rel.ocid || `${rel.tender?.id || ''}_${rel.date || ''}`;
+                if (key && seenOcids.has(key)) continue;
+                if (key) seenOcids.add(key);
+                releases.push(rel);
+              }
+            } else {
+              skippedChunks += 1;
+              if (result.reason instanceof Error && result.reason.message) {
+                firstErrorReason = result.reason.message;
+              }
+            }
           }
-        } else {
-          skippedChunks += 1;
+        };
+
+        const wave1 = Array.from({ length: baseChunkCount }, (_, i) => startChunkPage + i);
+        await runWave(wave1);
+
+        if (tenderNumberLower) {
+          const interimMatches = releases
+            .filter((r) => r.tender && (r.tender.title || r.tender.description))
+            .map(normalizeRelease)
+            .filter(matchesFilters);
+
+          if (interimMatches.length === 0) {
+            const wave2 = Array.from({ length: 6 }, (_, i) => startChunkPage + baseChunkCount + i);
+            await runWave(wave2);
+          }
         }
       }
 
       if (releases.length === 0 && skippedChunks > 0) {
-        const firstErr = settled.find((s) => s.status === 'rejected') as
-          | PromiseRejectedResult
-          | undefined;
-        const reason = firstErr?.reason instanceof Error ? firstErr.reason.message : 'HTTP 500';
         res.status(502).json({
-          error: `National Treasury OCDS API returned ${reason} for all requested batches. Try narrowing your date range or analyze a custom tender below.`,
+          error: `National Treasury OCDS API returned ${firstErrorReason} for all requested batches. Try narrowing your date range or analyze a custom tender below.`,
         });
         return;
       }
 
       const normalized = releases
         .filter((r) => r.tender && (r.tender.title || r.tender.description))
-        .map((r) => {
-          const t = r.tender!;
-          const entityName = t.procuringEntity?.name || r.buyer?.name || 'Public Sector Entity';
-          const description = (t.description || '').trim();
-          const title = (t.title || t.id || r.ocid || 'Untitled Tender').trim();
-          const combined = `${title} ${description} ${entityName} ${t.submissionMethodDetails || ''}`;
-          const province = inferProvince(combined);
-          const closingDate = (t.tenderPeriod?.endDate || '').slice(0, 10);
-          const pubDate = (t.tenderPeriod?.startDate || r.date || '').slice(0, 10);
-
-          const docs = (t.documents || [])
-            .filter((d) => d.url && d.url.startsWith('https://'))
-            .slice(0, 6)
-            .map((d) => ({
-              id: d.id || '',
-              title: d.title || 'Tender Document',
-              url: d.url!,
-              format: d.format || 'pdf',
-            }));
-
-          return {
-            ocid: r.ocid || `ocds_${t.id || Date.now()}`,
-            tenderId: t.id || r.ocid || '',
-            referenceCode: title.slice(0, 64),
-            title: description ? description.slice(0, 160) : title.slice(0, 160),
-            description: description || title,
-            procuringEntity: entityName.slice(0, 140),
-            category: (t.mainProcurementCategory || 'works').toLowerCase(),
-            province,
-            closingDate,
-            publishedDate: pubDate,
-            estimatedValue: Number(t.value?.amount || 0),
-            currency: t.value?.currency || 'ZAR',
-            submissionMethod:
-              (t.submissionMethod || []).join(', ') ||
-              t.submissionMethodDetails ||
-              'Official eTenders Portal / Bid Box',
-            portalUrl: 'https://www.etenders.gov.za/',
-            documents: docs,
-          };
-        })
-        .filter((item) => {
-          if (provinceFilter && provinceFilter !== 'all' && item.province !== provinceFilter) {
-            return false;
-          }
-          if (categoryFilter && categoryFilter !== 'all') {
-            if (categoryFilter === 'construction') {
-              const hay = `${item.title} ${item.description} ${item.category}`.toLowerCase();
-              const isConstruction =
-                item.category.includes('works') ||
-                /construct|build|civil|cidb|road|roof|renovat|fenc|electri|plumb|water|structur|facilit|mainten/.test(
-                  hay,
-                );
-              if (!isConstruction) return false;
-            } else if (!item.category.includes(categoryFilter)) {
-              return false;
-            }
-          }
-          if (keyword) {
-            const hay = `${item.referenceCode} ${item.title} ${item.description} ${item.procuringEntity}`.toLowerCase();
-            if (!hay.includes(keyword)) return false;
-          }
-          return true;
-        })
+        .map(normalizeRelease)
+        .filter(matchesFilters)
         .sort((a, b) => {
           if (!a.closingDate && !b.closingDate) return 0;
           if (!a.closingDate) return 1;
@@ -766,8 +974,19 @@ async function startServer() {
           return a.closingDate.localeCompare(b.closingDate);
         });
 
+      const counts = {
+        all: normalized.length,
+        tenders: normalized.filter((item) => item.noticeType === 'tender').length,
+        rfqs: normalized.filter((item) => item.noticeType === 'rfq').length,
+      };
+      const filteredByNoticeType =
+        noticeTypeFilter === 'all'
+          ? normalized
+          : normalized.filter((item) => item.noticeType === noticeTypeFilter);
+
       res.json({
-        tenders: normalized,
+        tenders: filteredByNoticeType,
+        counts,
         totalRaw: releases.length,
         source: 'ocds-api.etenders.gov.za',
         fetchedAt: publishedDate || new Date().toISOString(),
@@ -862,6 +1081,7 @@ async function startServer() {
         label: 'SARS Documents (TCS PIN)',
         accepted: ['SARS Tax Compliance / PIN', 'SARS Documents (TCS PIN)', 'Tax Clearance PIN'],
       },
+      { label: 'B-BBEE Certificate', accepted: ['B-BBEE Certificate'] },
     ];
     for (const grp of mandatoryGroups) {
       if (!grp.accepted.some((t) => uploadedDocTypes.has(t))) {
@@ -890,8 +1110,14 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
+      const isRfq =
+        String(tender.noticeType || '').toLowerCase() === 'rfq' ||
+        /\brfq\b|request for quotation|\brq[-_\s/]*\d{2,}|req\d{4,}/i.test(
+          `${String(tender.referenceCode || '')} ${String(tender.title || '')} ${String(tender.procurementMethodDetails || '')}`,
+        );
+      const noticeLabel = isRfq ? 'Request for Quotation (RFQ)' : 'formal Tender / RFB / RFP';
       const prompt = `Act as a senior South African public procurement and construction tender specialist (National Treasury PFMA/MFMA, CIDB, CSD, and B-BBEE regulations).
-Evaluate whether this construction company qualifies to bid on the following tender and provide structured actionable guidance.
+Evaluate whether this construction company qualifies to respond to the following ${noticeLabel} and provide structured actionable guidance. Note that RFQs typically have shorter turnaround times, quotation pricing schedules (e.g. SBD 4 / SBD 6.1), and lighter submission packs than full open tenders.
 Use SI metric units exclusively (metres, m², m³, mm, kg, tonnes, °C) for all dimensions, engineering specifications, and quantities, and express financial figures in South African Rand (ZAR / R) by default.
 
 Company Profile:
@@ -905,50 +1131,48 @@ ${JSON.stringify(tender, null, 2)}
 
 Return strictly JSON matching the schema.`;
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-helium',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                qualified: { type: Type.BOOLEAN },
-                matchScore: { type: Type.INTEGER },
-                biddingMethodSuggestion: { type: Type.STRING },
-                missingDocuments: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                complianceChecks: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                keyRisks: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                recommendedNextSteps: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                rationaleSummary: { type: Type.STRING },
+      const response = await generateContentWithFallback(ai, {
+        label: 'Evaluate',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              qualified: { type: Type.BOOLEAN },
+              matchScore: { type: Type.INTEGER },
+              biddingMethodSuggestion: { type: Type.STRING },
+              missingDocuments: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
               },
-              required: [
-                'qualified',
-                'matchScore',
-                'biddingMethodSuggestion',
-                'missingDocuments',
-                'complianceChecks',
-                'keyRisks',
-                'recommendedNextSteps',
-                'rationaleSummary',
-              ],
+              complianceChecks: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              keyRisks: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              recommendedNextSteps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              rationaleSummary: { type: Type.STRING },
             },
+            required: [
+              'qualified',
+              'matchScore',
+              'biddingMethodSuggestion',
+              'missingDocuments',
+              'complianceChecks',
+              'keyRisks',
+              'recommendedNextSteps',
+              'rationaleSummary',
+            ],
           },
-        }),
-      );
+        },
+      });
 
       const parsed = parseModelJson<Record<string, unknown>>(response.text);
       res.json({
@@ -972,68 +1196,130 @@ Return strictly JSON matching the schema.`;
       expectedDocType?: string;
     };
 
-    if (!fileName || !mimeType || !base64Data) {
-      res.status(400).json({ error: 'fileName, mimeType, and base64Data are required.' });
+    if (!fileName || !base64Data) {
+      res.status(400).json({ error: 'fileName and base64Data are required.' });
       return;
     }
 
-    const allowedMimes = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'];
-    if (!allowedMimes.includes(mimeType)) {
+    const cleanFileName = sanitizeShortStr(fileName, 180) || 'compliance-document.pdf';
+    const rawMime = (typeof mimeType === 'string' ? mimeType : '').split(';')[0].trim().toLowerCase();
+    const mimeAliases: Record<string, string> = {
+      'application/pdf': 'application/pdf',
+      'application/x-pdf': 'application/pdf',
+      'application/acrobat': 'application/pdf',
+      'applications/vnd.pdf': 'application/pdf',
+      'text/pdf': 'application/pdf',
+      'image/png': 'image/png',
+      'image/x-png': 'image/png',
+      'image/jpeg': 'image/jpeg',
+      'image/jpg': 'image/jpeg',
+      'image/pjpeg': 'image/jpeg',
+      'image/webp': 'image/webp',
+    };
+    const extMimeMap: Record<string, string> = {
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+    };
+    const ext = cleanFileName.includes('.')
+      ? cleanFileName.slice(cleanFileName.lastIndexOf('.') + 1).toLowerCase()
+      : '';
+    const resolvedMime = mimeAliases[rawMime] || extMimeMap[ext] || '';
+
+    if (!resolvedMime) {
       res.status(400).json({
         error: 'Unsupported document type. Upload PDF, PNG, JPG, or WEBP.',
       });
       return;
     }
 
-    if (base64Data.length > 8 * 1024 * 1024) {
-      res.status(400).json({ error: 'File exceeds maximum 6MB verification payload.' });
+    const cleanedBase64 = String(base64Data)
+      .replace(/^data:[^;]+;base64,/i, '')
+      .replace(/\s+/g, '');
+
+    if (!cleanedBase64) {
+      res.status(400).json({ error: 'Uploaded file appears to be empty.' });
+      return;
+    }
+
+    if (cleanedBase64.length > 10 * 1024 * 1024) {
+      res.status(400).json({ error: 'File exceeds maximum AI OCR verification size (approx. 7MB).' });
       return;
     }
 
     try {
       const ai = getGeminiClient();
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-helium',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: base64Data,
-                },
-              },
-              {
-                text: `Inspect this South African company & procurement compliance document ("${fileName}", expected type "${expectedDocType || 'Unknown'}"). Supported statutory document categories include CSD Summary Report (MAAA number), CIDB Certificate (CRS/grading), COIDA Letter of Good Standing, UIF Registration/Compliance Certificate, CIPC Registration/CoR14.3/MOI, Certified Director IDs, SARS Tax Compliance Status (TCS PIN), and B-BBEE Certificate. Extract the detected document category, registration/PIN/ID/certificate number, issuing authority, expiry date (in YYYY-MM-DD format if visible, else empty string), whether it appears complete and readable, and brief verification notes.`,
-              },
-            ],
-          },
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                detectedDocType: { type: Type.STRING },
-                registrationOrPin: { type: Type.STRING },
-                issuer: { type: Type.STRING },
-                expiryDate: { type: Type.STRING },
-                isComplete: { type: Type.BOOLEAN },
-                verificationNotes: { type: Type.STRING },
-              },
-              required: [
-                'detectedDocType',
-                'registrationOrPin',
-                'issuer',
-                'expiryDate',
-                'isComplete',
-                'verificationNotes',
-              ],
+      const ocrContents = {
+        parts: [
+          {
+            inlineData: {
+              mimeType: resolvedMime,
+              data: cleanedBase64,
             },
           },
-        }),
-      );
+          {
+            text: `Inspect this South African company & procurement compliance document ("${cleanFileName}", expected type "${sanitizeShortStr(expectedDocType, 80) || 'Unknown'}"). Supported statutory document categories include CSD Summary Report (MAAA number), CIDB Certificate (CRS/grading), COIDA Letter of Good Standing, UIF Registration/Compliance Certificate, CIPC Registration/CoR14.3/MOI, Certified Director IDs, SARS Tax Compliance Status (TCS PIN), and B-BBEE Certificate. Extract the detected document category, registration/PIN/ID/certificate number, issuing authority, expiry date (in YYYY-MM-DD format if visible, else empty string), whether it appears complete and readable, and brief verification notes.`,
+          },
+        ],
+      };
+      const ocrConfig = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            detectedDocType: { type: Type.STRING },
+            registrationOrPin: { type: Type.STRING },
+            issuer: { type: Type.STRING },
+            expiryDate: { type: Type.STRING },
+            isComplete: { type: Type.BOOLEAN },
+            verificationNotes: { type: Type.STRING },
+          },
+          required: [
+            'detectedDocType',
+            'registrationOrPin',
+            'issuer',
+            'expiryDate',
+            'isComplete',
+            'verificationNotes',
+          ],
+        },
+      };
 
-      const verification = parseModelJson<Record<string, unknown>>(response.text);
+      let response;
+      try {
+        response = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-3.5-flash-lite',
+              contents: ocrContents,
+              config: ocrConfig,
+            }),
+          2,
+          400,
+        );
+      } catch (primaryErr) {
+        console.warn(
+          '[OCR] Primary model failed, retrying with fallback model:',
+          primaryErr instanceof Error ? primaryErr.message : primaryErr,
+        );
+        response = await ai.models.generateContent({
+          model: 'gemini-helium',
+          contents: ocrContents,
+          config: ocrConfig,
+        });
+      }
+
+      const rawVerification = parseModelJson<Record<string, unknown>>(response.text);
+      const verification = {
+        detectedDocType: sanitizeShortStr(rawVerification.detectedDocType, 100),
+        registrationOrPin: sanitizeShortStr(rawVerification.registrationOrPin, 64),
+        issuer: sanitizeShortStr(rawVerification.issuer, 120),
+        expiryDate: sanitizeShortStr(rawVerification.expiryDate, 32),
+        isComplete: Boolean(rawVerification.isComplete),
+        verificationNotes: sanitizeShortStr(rawVerification.verificationNotes, 500),
+      };
       res.json({ verification });
     } catch (err) {
       sendApiError(res, err, 'Document OCR verification failed.');
@@ -1055,14 +1341,29 @@ Return strictly JSON matching the schema.`;
 
     try {
       const ai = getGeminiClient();
-      const prompt = `Act as a senior South African construction bid writer preparing a tender submission package for human review prior to portal upload on etenders.gov.za.
-Generate a thorough, realistic, compliant bid preparation draft tailored to this tender and company profile.
-Use SI metric units exclusively (metres, m², m³, mm, kg, tonnes, °C) for all dimensions, engineering specifications, site conditions, and BOQ quantities, and use South African Rand (ZAR / R) as the default currency for all pricing schedules and monetary figures.
+      const noticeType =
+        typeof tender.noticeType === 'string' && tender.noticeType.toLowerCase() === 'rfq'
+          ? 'RFQ (Request for Quotation)'
+          : 'Formal Tender (RFB/RFP)';
+      const isRfq = noticeType.startsWith('RFQ');
 
-Company Profile:
+      const prompt = `Act as a senior South African construction bid writer preparing a submission-ready ${noticeType} package for human review prior to portal upload on etenders.gov.za.
+An official company letterhead block (logo, company name, tagline, address, contact info, CIPC/CSD/CIDB/SARS/B-BBEE/COIDA/UIF numbers, recipient metadata table, and director signature block) is automatically wrapped around your output during preview, printing, Google Docs, Word, PDF, and TXT export.
+Do NOT repeat a letterhead block or fake placeholders like "[Insert Company Name]" inside the prose — write clean, authoritative body copy using the exact company details, tender reference, closing date, and director names supplied below.
+
+Formatting & length rules:
+- Use SI metric units exclusively (metres, m², m³, mm, kg, tonnes, °C) and South African Rand (ZAR / R) for monetary values.
+- Use plain text with clear paragraph breaks, "- " bullet lines, and numbered phase labels (e.g., "Phase 1: Site Establishment"). Do NOT use Markdown symbols like **, ##, or tables.
+- "coverLetter": ${isRfq ? 'Concise, persuasive quotation cover letter (900-1800 characters)' : 'Executive cover letter & bid declaration summary (1400-2600 characters)'} addressing the procuring entity directly, confirming CSD/B-BBEE/CIDB/Tax readiness, and referencing the exact bid/RFQ number. Keep strictly under 3100 characters.
+- "technicalMethodology": ${isRfq ? 'Focused scope delivery, programme, QA & OHS plan (1000-2200 characters)' : 'Structured phased execution plan covering site establishment, procurement, construction sequencing, OHS Act compliance, quality assurance, and commissioning (1600-2900 characters)'}. Keep strictly under 3100 characters.
+- "pricingScheduleNotes": Commercial & BOQ assumptions in ZAR covering VAT status, provisional sums, escalation, payment terms, validity period, and site preliminaries. Keep strictly under 1250 characters.
+- "riskMitigationPlan": Key delivery, safety, weather, supply-chain, and compliance risks with concrete mitigations (4-6 "- " bullets). Keep under 1400 characters.
+- "complianceChecklist": ${isRfq ? 'Essential RFQ returnables (typically SBD 1, SBD 4, SBD 6.1, CSD, Tax PIN, B-BBEE, CIDB/COIDA where applicable)' : 'Full South African public tender returnables (SBD 1, SBD 3.1/3.2/3.3, SBD 4, SBD 6.1, SBD 8/9 where applicable, CSD Report, CIDB, COIDA, UIF, CIPC, Tax PIN, B-BBEE)'}. Set status accurately based on the company profile ("Ready", "Verify", or "Action Needed").
+
+Company Profile & Signatories:
 ${JSON.stringify(companyProfile, null, 2)}
 
-Tender Details:
+Opportunity Details (${noticeType}):
 ${JSON.stringify(tender, null, 2)}
 
 Qualification Assessment:
@@ -1070,53 +1371,57 @@ ${JSON.stringify(evaluation || {}, null, 2)}
 
 Return strictly JSON matching the schema.`;
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-helium',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
+      const requestSchema = {
+        type: Type.OBJECT,
+        properties: {
+          coverLetter: { type: Type.STRING },
+          technicalMethodology: { type: Type.STRING },
+          pricingScheduleNotes: { type: Type.STRING },
+          riskMitigationPlan: { type: Type.STRING },
+          complianceChecklist: {
+            type: Type.ARRAY,
+            items: {
               type: Type.OBJECT,
               properties: {
-                coverLetter: { type: Type.STRING },
-                technicalMethodology: { type: Type.STRING },
-                pricingScheduleNotes: { type: Type.STRING },
-                riskMitigationPlan: { type: Type.STRING },
-                complianceChecklist: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      formCode: { type: Type.STRING },
-                      requirement: { type: Type.STRING },
-                      status: { type: Type.STRING },
-                      note: { type: Type.STRING },
-                    },
-                    required: ['formCode', 'requirement', 'status', 'note'],
-                  },
-                },
+                formCode: { type: Type.STRING },
+                requirement: { type: Type.STRING },
+                status: { type: Type.STRING },
+                note: { type: Type.STRING },
               },
-              required: [
-                'coverLetter',
-                'technicalMethodology',
-                'pricingScheduleNotes',
-                'riskMitigationPlan',
-                'complianceChecklist',
-              ],
+              required: ['formCode', 'requirement', 'status', 'note'],
             },
           },
-        }),
-      );
+        },
+        required: [
+          'coverLetter',
+          'technicalMethodology',
+          'pricingScheduleNotes',
+          'riskMitigationPlan',
+          'complianceChecklist',
+        ],
+      };
 
-      const draft = parseModelJson<Record<string, unknown>>(response.text);
+      const draftResponse = await generateContentWithFallback(ai, {
+        label: 'Draft',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: requestSchema,
+        },
+      });
+      const responseText = draftResponse.text;
+
+      const draft = parseModelJson<Record<string, unknown>>(responseText);
       res.json({
         draft: {
           ...draft,
           generatedAt: new Date().toISOString(),
-          portalUrl: 'https://www.etenders.gov.za/',
+          portalUrl:
+            typeof tender.portalUrl === 'string' && /^https?:\/\//i.test(tender.portalUrl)
+              ? tender.portalUrl
+              : 'https://www.etenders.gov.za/',
           humanSubmissionNotice:
-            'Human-in-the-loop safeguard: Review all generated SBD disclosures, sign physically/digitally as authorized officer, and perform final submission via the official eTenders portal.',
+            'Human-in-the-loop safeguard: Review all generated SBD disclosures, sign physically/digitally as authorized officer, and perform final submission via the official eTenders or buyer portal.',
         },
       });
     } catch (err) {
@@ -1220,25 +1525,492 @@ Return strictly JSON matching the schema.`;
             milestonesText: { type: Type.STRING },
           };
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-helium',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: schemaProps,
-              required: Object.keys(schemaProps),
-            },
+      const response = await generateContentWithFallback(ai, {
+        label: 'BusinessPlan',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: schemaProps,
+            required: Object.keys(schemaProps),
           },
-        }),
-      );
+        },
+      });
 
       const draft = parseModelJson<Record<string, string>>(response.text);
       res.json({ draft });
     } catch (err) {
       sendApiError(res, err, 'Business plan draft generation failed.');
+    }
+  });
+
+  // 6. Business Plan Upload & Company Profile Extraction (PDF, Image, TXT, MD, CSV)
+  app.post('/api/company/analyze-business-plan', requireAuth, async (req, res) => {
+    const { fileName, mimeType, base64Data, textContent, existingCompanyName } = getSafeBody(req) as {
+      fileName?: string;
+      mimeType?: string;
+      base64Data?: string;
+      textContent?: string;
+      existingCompanyName?: string;
+    };
+
+    const cleanFileName = sanitizeShortStr(fileName, 180) || 'business-plan.pdf';
+    const rawMime = (typeof mimeType === 'string' ? mimeType : '').split(';')[0].trim().toLowerCase();
+    const mimeAliases: Record<string, string> = {
+      'application/pdf': 'application/pdf',
+      'application/x-pdf': 'application/pdf',
+      'application/acrobat': 'application/pdf',
+      'applications/vnd.pdf': 'application/pdf',
+      'text/pdf': 'application/pdf',
+      'image/png': 'image/png',
+      'image/x-png': 'image/png',
+      'image/jpeg': 'image/jpeg',
+      'image/jpg': 'image/jpeg',
+      'image/pjpeg': 'image/jpeg',
+      'image/webp': 'image/webp',
+      'text/plain': 'text/plain',
+      'text/markdown': 'text/markdown',
+      'text/x-markdown': 'text/markdown',
+      'text/csv': 'text/csv',
+      'application/csv': 'text/csv',
+    };
+    const extMimeMap: Record<string, string> = {
+      pdf: 'application/pdf',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      txt: 'text/plain',
+      md: 'text/markdown',
+      markdown: 'text/markdown',
+      csv: 'text/csv',
+    };
+    const ext = cleanFileName.includes('.')
+      ? cleanFileName.slice(cleanFileName.lastIndexOf('.') + 1).toLowerCase()
+      : '';
+    const resolvedMime = mimeAliases[rawMime] || extMimeMap[ext] || '';
+
+    if (!resolvedMime) {
+      res.status(400).json({
+        error: 'Unsupported business plan format. Upload a PDF, PNG, JPG, WEBP, TXT, MD, or CSV file.',
+      });
+      return;
+    }
+
+    const isTextDoc =
+      resolvedMime === 'text/plain' ||
+      resolvedMime === 'text/markdown' ||
+      resolvedMime === 'text/csv';
+
+    const cleanedBase64 =
+      typeof base64Data === 'string'
+        ? base64Data.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
+        : '';
+
+    let plainText = typeof textContent === 'string' ? textContent.trim() : '';
+    if (isTextDoc && !plainText && cleanedBase64) {
+      try {
+        plainText = Buffer.from(cleanedBase64, 'base64').toString('utf8').trim();
+      } catch {
+        plainText = '';
+      }
+    }
+
+    if (isTextDoc) {
+      if (!plainText) {
+        res.status(400).json({ error: 'The uploaded text business plan appears to be empty.' });
+        return;
+      }
+      if (plainText.length > 120_000) {
+        plainText = plainText.slice(0, 120_000);
+      }
+    } else {
+      if (!cleanedBase64) {
+        res.status(400).json({ error: 'The uploaded business plan file appears to be empty.' });
+        return;
+      }
+      if (cleanedBase64.length > 10 * 1024 * 1024) {
+        res.status(400).json({
+          error: 'File exceeds the maximum AI extraction size (approx. 5.5MB).',
+        });
+        return;
+      }
+    }
+
+    const sanitizeUtf8 = (val: unknown, maxBytes: number): string => {
+      const str = typeof val === 'string' ? val.trim() : '';
+      if (!str || maxBytes <= 0) return '';
+      if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+      let out = '';
+      let bytes = 0;
+      for (const ch of str) {
+        const b = Buffer.byteLength(ch, 'utf8');
+        if (bytes + b > maxBytes) break;
+        out += ch;
+        bytes += b;
+      }
+      return out.trim();
+    };
+
+    const nonNegNum = (val: unknown, max?: number): number => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0) return 0;
+      return max !== undefined ? Math.min(max, n) : n;
+    };
+
+    const SA_PROVINCE_SET = new Set([
+      'Gauteng',
+      'Western Cape',
+      'KwaZulu-Natal',
+      'Eastern Cape',
+      'Free State',
+      'Limpopo',
+      'Mpumalanga',
+      'North West',
+      'Northern Cape',
+      'National',
+    ]);
+
+    const extractionSchema = {
+      type: 'object',
+      properties: {
+        company: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            licenseNumber: { type: 'string' },
+            region: { type: 'string' },
+            annualRevenueTarget: { type: 'number' },
+          },
+          required: ['name', 'licenseNumber', 'region', 'annualRevenueTarget'],
+        },
+        statutory: {
+          type: 'object',
+          properties: {
+            cipcRegistrationNumber: { type: 'string' },
+            sarsTaxNumber: { type: 'string' },
+            taxClearancePin: { type: 'string' },
+            taxClearanceExpiry: { type: 'string' },
+            csdNumber: { type: 'string' },
+            csdStatus: { type: 'string' },
+            cidbCrsNumber: { type: 'string' },
+            cidbGrade: { type: 'string' },
+            coidaNumber: { type: 'string' },
+            uifReferenceNumber: { type: 'string' },
+            bbbeeLevel: { type: 'number' },
+            physicalAddress: { type: 'string' },
+            contactPhone: { type: 'string' },
+            primaryProvince: { type: 'string' },
+            alertEmail: { type: 'string' },
+            coreCapabilities: { type: 'string' },
+          },
+          required: [
+            'cipcRegistrationNumber',
+            'sarsTaxNumber',
+            'taxClearancePin',
+            'taxClearanceExpiry',
+            'csdNumber',
+            'csdStatus',
+            'cidbCrsNumber',
+            'cidbGrade',
+            'coidaNumber',
+            'uifReferenceNumber',
+            'bbbeeLevel',
+            'physicalAddress',
+            'contactPhone',
+            'primaryProvince',
+            'alertEmail',
+            'coreCapabilities',
+          ],
+        },
+        directors: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              fullName: { type: 'string' },
+              idNumber: { type: 'string' },
+              roleTitle: { type: 'string' },
+              shareholdingPct: { type: 'number' },
+              email: { type: 'string' },
+              phone: { type: 'string' },
+            },
+            required: ['fullName', 'idNumber', 'roleTitle', 'shareholdingPct', 'email', 'phone'],
+          },
+        },
+        businessPlan: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            planType: { type: 'string' },
+            planningHorizon: { type: 'string' },
+            targetYear: { type: 'string' },
+            executiveSummary: { type: 'string' },
+            companyOverview: { type: 'string' },
+            marketAnalysis: { type: 'string' },
+            servicesAndCompetitiveEdge: { type: 'string' },
+            salesAndTenderStrategy: { type: 'string' },
+            operationsAndDelivery: { type: 'string' },
+            teamAndGovernance: { type: 'string' },
+            riskAndCompliancePlan: { type: 'string' },
+            year1Revenue: { type: 'number' },
+            year2Revenue: { type: 'number' },
+            year3Revenue: { type: 'number' },
+            grossMarginPct: { type: 'number' },
+            monthlyFixedOverhead: { type: 'number' },
+            startupOrCapexBudget: { type: 'number' },
+            fundingRequired: { type: 'number' },
+            workingCapitalMonths: { type: 'number' },
+            milestonesText: { type: 'string' },
+          },
+          required: [
+            'title',
+            'planType',
+            'planningHorizon',
+            'targetYear',
+            'executiveSummary',
+            'companyOverview',
+            'marketAnalysis',
+            'servicesAndCompetitiveEdge',
+            'salesAndTenderStrategy',
+            'operationsAndDelivery',
+            'teamAndGovernance',
+            'riskAndCompliancePlan',
+            'year1Revenue',
+            'year2Revenue',
+            'year3Revenue',
+            'grossMarginPct',
+            'monthlyFixedOverhead',
+            'startupOrCapexBudget',
+            'fundingRequired',
+            'workingCapitalMonths',
+            'milestonesText',
+          ],
+        },
+        extractionNotes: { type: 'string' },
+      },
+      required: ['company', 'statutory', 'directors', 'businessPlan', 'extractionNotes'],
+    };
+
+    const instructionPrompt = `You are a South African construction company onboarding analyst.
+Extract ONLY facts explicitly present (or clearly summarized) in the uploaded business plan "${cleanFileName}" (existing workspace name: "${sanitizeUtf8(existingCompanyName, 100) || 'Unknown'}").
+Do NOT fabricate registration numbers, PINs, ID numbers, phone numbers, or emails—return an empty string "" or 0 when a value is not mentioned in the document.
+Use South African Rand (ZAR) as numeric values (no currency symbols or commas).
+Use SI metric units exclusively (metres, m², m³, mm, kg, tonnes, °C) in summaries.
+For enums:
+- csdStatus: one of "Compliant", "Pending", "Non-Compliant" (default "Pending" if unknown).
+- bbbeeLevel: integer 1 to 8 (0 if not stated).
+- primaryProvince: one of Gauteng, Western Cape, KwaZulu-Natal, Eastern Cape, Free State, Limpopo, Mpumalanga, North West, Northern Cape, National (empty string if unclear).
+- taxClearanceExpiry: YYYY-MM-DD if visible, else "".
+- planType: one of "annual-growth", "bank-funding", "tender-expansion", "cidb-upgrade", "custom".
+- planningHorizon: one of "1-year", "3-year", "5-year".
+- targetYear: 4-digit year string (e.g. "${new Date().getFullYear()}").
+Keep coreCapabilities concise (under 360 characters). Keep each narrative business plan section crisp and well-summarized (under 2200 characters). Extract up to 10 directors/key owners if listed.`;
+
+    try {
+      const ai = getGeminiClient();
+      const inputBlocks: Array<
+        | { type: 'document'; mime_type: string; data: string }
+        | { type: 'image'; mime_type: string; data: string }
+        | { type: 'text'; text: string }
+      > = isTextDoc
+        ? [
+            {
+              type: 'text',
+              text: `${instructionPrompt}\n\n--- BUSINESS PLAN TEXT ---\n${plainText}`,
+            },
+          ]
+        : [
+            resolvedMime === 'application/pdf'
+              ? { type: 'document', mime_type: 'application/pdf', data: cleanedBase64 }
+              : { type: 'image', mime_type: resolvedMime, data: cleanedBase64 },
+            { type: 'text', text: instructionPrompt },
+          ];
+
+      let interaction;
+      try {
+        interaction = await withRetry(
+          () =>
+            ai.interactions.create({
+              model: 'gemini-3.5-flash-lite',
+              input: inputBlocks,
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: extractionSchema,
+              },
+            }),
+          2,
+          400,
+        );
+      } catch (primaryErr) {
+        console.warn(
+          '[BusinessPlanExtract] Primary model failed, retrying with fallback model:',
+          primaryErr instanceof Error ? primaryErr.message : primaryErr,
+        );
+        interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: inputBlocks,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: extractionSchema,
+          },
+        });
+      }
+
+      const raw = parseModelJson<Record<string, unknown>>(interaction.output_text || '{}');
+      const rawComp = (raw.company && typeof raw.company === 'object'
+        ? raw.company
+        : {}) as Record<string, unknown>;
+      const rawStat = (raw.statutory && typeof raw.statutory === 'object'
+        ? raw.statutory
+        : {}) as Record<string, unknown>;
+      const rawBp = (raw.businessPlan && typeof raw.businessPlan === 'object'
+        ? raw.businessPlan
+        : {}) as Record<string, unknown>;
+      const rawDirs = Array.isArray(raw.directors) ? raw.directors : [];
+
+      const validCsdStatuses = new Set(['Compliant', 'Pending', 'Non-Compliant']);
+      const validPlanTypes = new Set([
+        'annual-growth',
+        'bank-funding',
+        'tender-expansion',
+        'cidb-upgrade',
+        'custom',
+      ]);
+      const validHorizons = new Set(['1-year', '3-year', '5-year']);
+
+      const rawProvince = sanitizeUtf8(rawStat.primaryProvince, 40);
+      const primaryProvince = SA_PROVINCE_SET.has(rawProvince) ? rawProvince : '';
+      const rawExpiry = sanitizeUtf8(rawStat.taxClearanceExpiry, 32);
+      const taxClearanceExpiry = /^\d{4}-\d{2}-\d{2}$/.test(rawExpiry) ? rawExpiry : '';
+      const rawBbbee = Math.round(Number(rawStat.bbbeeLevel) || 0);
+      const bbbeeLevel = rawBbbee >= 1 && rawBbbee <= 8 ? rawBbbee : 0;
+
+      const year1Revenue = Math.round(nonNegNum(rawBp.year1Revenue));
+      const annualRevenueTarget = Math.round(nonNegNum(rawComp.annualRevenueTarget)) || year1Revenue;
+
+      const company = {
+        name: sanitizeUtf8(rawComp.name, 120),
+        licenseNumber: sanitizeUtf8(rawComp.licenseNumber, 64),
+        region: sanitizeUtf8(rawComp.region, 100) || primaryProvince,
+        annualRevenueTarget,
+      };
+
+      const statutory = {
+        cipcRegistrationNumber: sanitizeUtf8(rawStat.cipcRegistrationNumber, 64),
+        sarsTaxNumber: sanitizeUtf8(rawStat.sarsTaxNumber, 40),
+        taxClearancePin: sanitizeUtf8(rawStat.taxClearancePin, 40),
+        taxClearanceExpiry,
+        csdNumber: sanitizeUtf8(rawStat.csdNumber, 40),
+        csdStatus: (validCsdStatuses.has(String(rawStat.csdStatus))
+          ? String(rawStat.csdStatus)
+          : 'Pending') as 'Compliant' | 'Pending' | 'Non-Compliant',
+        cidbCrsNumber: sanitizeUtf8(rawStat.cidbCrsNumber, 40),
+        cidbGrade: sanitizeUtf8(rawStat.cidbGrade, 32),
+        coidaNumber: sanitizeUtf8(rawStat.coidaNumber, 64),
+        uifReferenceNumber: sanitizeUtf8(rawStat.uifReferenceNumber, 64),
+        bbbeeLevel,
+        physicalAddress: sanitizeUtf8(rawStat.physicalAddress, 220),
+        contactPhone: sanitizeUtf8(rawStat.contactPhone, 40),
+        primaryProvince,
+        alertEmail: sanitizeUtf8(rawStat.alertEmail, 160),
+        coreCapabilities: sanitizeUtf8(rawStat.coreCapabilities, 400),
+      };
+
+      const directors = rawDirs
+        .slice(0, 10)
+        .filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === 'object')
+        .map((d) => ({
+          fullName: sanitizeUtf8(d.fullName, 100),
+          idNumber: sanitizeUtf8(d.idNumber, 40),
+          roleTitle: sanitizeUtf8(d.roleTitle, 64) || 'Director',
+          shareholdingPct: Math.min(100, Math.max(0, Number(d.shareholdingPct) || 0)),
+          email: sanitizeUtf8(d.email, 160),
+          phone: sanitizeUtf8(d.phone, 40),
+        }))
+        .filter((d) => d.fullName.length >= 2);
+
+      const rawTargetYear = sanitizeUtf8(rawBp.targetYear, 12);
+      const targetYear = /^\d{4}/.test(rawTargetYear)
+        ? rawTargetYear.slice(0, 4)
+        : String(new Date().getFullYear());
+
+      const businessPlan = {
+        title:
+          sanitizeUtf8(rawBp.title, 160) ||
+          sanitizeUtf8(cleanFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '), 160) ||
+          'Imported Business Plan',
+        planType: (validPlanTypes.has(String(rawBp.planType))
+          ? String(rawBp.planType)
+          : 'annual-growth') as
+          | 'annual-growth'
+          | 'bank-funding'
+          | 'tender-expansion'
+          | 'cidb-upgrade'
+          | 'custom',
+        planningHorizon: (validHorizons.has(String(rawBp.planningHorizon))
+          ? String(rawBp.planningHorizon)
+          : '3-year') as '1-year' | '3-year' | '5-year',
+        targetYear,
+        executiveSummary: sanitizeUtf8(rawBp.executiveSummary, 2500),
+        companyOverview: sanitizeUtf8(rawBp.companyOverview, 2500),
+        marketAnalysis: sanitizeUtf8(rawBp.marketAnalysis, 2500),
+        servicesAndCompetitiveEdge: sanitizeUtf8(rawBp.servicesAndCompetitiveEdge, 2500),
+        salesAndTenderStrategy: sanitizeUtf8(rawBp.salesAndTenderStrategy, 2500),
+        operationsAndDelivery: sanitizeUtf8(rawBp.operationsAndDelivery, 2500),
+        teamAndGovernance: sanitizeUtf8(rawBp.teamAndGovernance, 2000),
+        riskAndCompliancePlan: sanitizeUtf8(rawBp.riskAndCompliancePlan, 2000),
+        year1Revenue,
+        year2Revenue: Math.round(nonNegNum(rawBp.year2Revenue)),
+        year3Revenue: Math.round(nonNegNum(rawBp.year3Revenue)),
+        grossMarginPct: Math.round(nonNegNum(rawBp.grossMarginPct, 100) * 10) / 10,
+        monthlyFixedOverhead: Math.round(nonNegNum(rawBp.monthlyFixedOverhead)),
+        startupOrCapexBudget: Math.round(nonNegNum(rawBp.startupOrCapexBudget)),
+        fundingRequired: Math.round(nonNegNum(rawBp.fundingRequired)),
+        workingCapitalMonths: Math.min(36, Math.round(nonNegNum(rawBp.workingCapitalMonths, 36))),
+        milestonesText: sanitizeUtf8(rawBp.milestonesText, 2000),
+      };
+
+      const detectedFieldsCount =
+        [
+          company.name,
+          company.licenseNumber,
+          company.region,
+          company.annualRevenueTarget > 0 ? '1' : '',
+          statutory.cipcRegistrationNumber,
+          statutory.sarsTaxNumber,
+          statutory.taxClearancePin,
+          statutory.taxClearanceExpiry,
+          statutory.csdNumber,
+          statutory.cidbCrsNumber,
+          statutory.cidbGrade,
+          statutory.coidaNumber,
+          statutory.uifReferenceNumber,
+          statutory.bbbeeLevel > 0 ? '1' : '',
+          statutory.physicalAddress,
+          statutory.contactPhone,
+          statutory.primaryProvince,
+          statutory.alertEmail,
+          statutory.coreCapabilities,
+        ].filter(Boolean).length + directors.length;
+
+      res.json({
+        extraction: {
+          company,
+          statutory,
+          directors,
+          businessPlan,
+          extractionNotes: sanitizeUtf8(raw.extractionNotes, 500),
+          detectedFieldsCount,
+        },
+      });
+    } catch (err) {
+      sendApiError(res, err, 'Business plan extraction failed.');
     }
   });
 
@@ -1285,8 +2057,15 @@ Return strictly JSON matching the schema.`;
       app.use(
         express.static(distDir, {
           setHeaders: (res, filePath) => {
-            if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+            if (
+              filePath.endsWith('sw.js') ||
+              filePath.endsWith('registerSW.js') ||
+              filePath.endsWith('index.html') ||
+              filePath.endsWith('manifest.webmanifest')
+            ) {
               res.setHeader('Cache-Control', 'no-cache');
+            } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             }
           },
         }),
@@ -1326,7 +2105,7 @@ Return strictly JSON matching the schema.`;
         err.type === 'entity.parse.failed'
           ? 'Invalid JSON request payload.'
           : err.type === 'entity.too.large'
-            ? 'Request payload exceeds the 8MB limit.'
+            ? 'Request payload exceeds the 12MB limit.'
             : status >= 500
               ? 'An unexpected server error occurred. Please retry.'
               : err.message || 'Request failed.';
